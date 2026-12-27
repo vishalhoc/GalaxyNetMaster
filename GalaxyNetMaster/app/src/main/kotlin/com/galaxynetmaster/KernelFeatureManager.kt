@@ -16,6 +16,10 @@ data class KernelFeatureSnapshot(
     val syslimiterForceDisable: Int? = null,
     val defaultQueueDiscipline: String = "Unknown",
     val qdiscs: Set<String> = emptySet(),
+    val activeQdiscRndis: String = "Unknown",
+    val activeQdiscRmnet: String = "Unknown",
+    val rndisUp: Boolean = false,
+    val rmnetUp: Boolean = false,
     val tetherBpfOffloadEnabled: Boolean? = null,
     val tetherOffloadErrorCount: Int = 0,
     val ipv4TtlTargetCompiled: Boolean = false,
@@ -28,6 +32,9 @@ data class KernelFeatureSnapshot(
     val usbRtl8152Compiled: Boolean = false,
     val usbAx88179Compiled: Boolean = false,
     val usbCdcNcmCompiled: Boolean = false,
+    val usbConfigfsNcmCompiled: Boolean = false,
+    val usbFNcmCompiled: Boolean = false,
+    val usbNcmFunctionPresent: Boolean = false,
     val usbRndisHostCompiled: Boolean = false,
     val usbMassStorageCompiled: Boolean = false,
     val usbConfigfsMassStorageCompiled: Boolean = false,
@@ -69,7 +76,7 @@ data class KernelFeatureSnapshot(
     val armCryptoCompiled: Boolean = false,
     val kernelSuCompiled: Boolean = false,
     val kernelSuUserspaceAvailable: Boolean = false,
-    // Kernel #7 Advanced Network Stack & Runtime Tuning
+    // Advanced Network Stack & Telemetry (Points 1, 2, 3)
     val ipvsTcpCompiled: Boolean = false,
     val ipvsUdpCompiled: Boolean = false,
     val ipvsIpv6Compiled: Boolean = false,
@@ -85,13 +92,52 @@ data class KernelFeatureSnapshot(
     val conntrackTimestampCompiled: Boolean = false,
     val conntrackTimestampEnabled: Boolean? = null,
     val ethtoolAvailable: Boolean = false,
+    val tcAvailable: Boolean = false,
     val tcpNotsentLowat: Long? = null,
     val busyPollUs: Int? = null,
-    val busyReadUs: Int? = null
+    val busyReadUs: Int? = null,
+    // v45 / v46 Feature Flags
+    val qdiscFqPieCompiled: Boolean = false,
+    val qdiscPlugCompiled: Boolean = false,
+    val actCtinfoCompiled: Boolean = false,
+    val actConnmarkCompiled: Boolean = false,
+    val actSkbmodCompiled: Boolean = false,
+    val actVlanCompiled: Boolean = false,
+    val clsFlowCompiled: Boolean = false,
+    val clsRoute4Compiled: Boolean = false,
+    val ematchMetaCompiled: Boolean = false,
+    val ematchIpsetCompiled: Boolean = false,
+    val xtConnbytesCompiled: Boolean = false,
+    val xtRecentCompiled: Boolean = false,
+    val xtCgroupCompiled: Boolean = false,
+    val cgroupNetPrioCompiled: Boolean = false,
+    val netL3MasterCompiled: Boolean = false,
+    val netVrfCompiled: Boolean = false,
+    val nfTablesCompiled: Boolean = false,
+    val nftCtCompiled: Boolean = false,
+    val nftCompatCompiled: Boolean = false,
+    val bbr2Compiled: Boolean = false,
+    // Live runtime toggle states
+    val tcpEcn: Int? = null,
+    val tcpSlowStartAfterIdle: Int? = null,
+    val tcpTwReuse: Int? = null,
+    val tcpFastOpen: Int? = null,
+    val tcpMtuProbing: Int? = null,
+    val tcpSynCookies: Int? = null,
+    val ctinfoActiveRndis: Boolean = false,
+    val ctinfoActiveRmnet: Boolean = false,
+    val connbytesRuleActive: Boolean = false,
+    val recentRuleActive: Boolean = false
 )
 
 object KernelFeatureManager {
     private const val FSYNC_PATH = "/sys/kernel/dyn_fsync/Dyn_fsync_active"
+    private const val PERSIST_DIR = "/data/adb/galaxy_suite_companion"
+    private val SAFE_IFACE_REGEX = Regex("^[a-zA-Z0-9._-]+$")
+    private val SAFE_CC_REGEX = Regex("^[a-z0-9_]+$")
+    private val SUPPORTED_QDISCS = setOf(
+        "fq_codel", "fq_pie", "cake", "fq", "pie", "codel", "sfq", "hfsc", "drr", "qfq", "pfifo_fast"
+    )
 
     suspend fun getSnapshot(): KernelFeatureSnapshot = withContext(Dispatchers.IO) {
         val script = """
@@ -103,6 +149,19 @@ object KernelFeatureManager {
                 grep -q "^CONFIG_${'$'}1=y${'$'}" "${'$'}cfg_file" && echo 1 || echo 0
             }
             emit() { printf '%s|%s\n' "${'$'}1" "${'$'}2"; }
+            tc_bin=${'$'}(command -v tc 2>/dev/null || ([ -x /system/bin/tc ] && echo /system/bin/tc) || echo "")
+            qdisc_of() {
+                if [ -n "${'$'}tc_bin" ]; then
+                    "${'$'}tc_bin" qdisc show dev "${'$'}1" 2>/dev/null | awk '/root/{print ${'$'}2; exit}'
+                fi
+            }
+            ctinfo_on() {
+                if [ -n "${'$'}tc_bin" ]; then
+                    "${'$'}tc_bin" filter show dev "${'$'}1" ingress 2>/dev/null | grep -q 'ctinfo' && echo 1 || echo 0
+                else
+                    echo 0
+                fi
+            }
             count_video=0
             for node in /dev/video[0-9]*; do [ -e "${'$'}node" ] && count_video=${'$'}((count_video + 1)); done
             count_dvb=0
@@ -129,14 +188,25 @@ object KernelFeatureManager {
             emit schedutil_down "${'$'}(cat /sys/devices/system/cpu/cpufreq/schedutil/down_rate_limit_us 2>/dev/null)"
             emit syslimiter "${'$'}(cat /proc/perfmgr/syslimiter/syslimiter_force_disable 2>/dev/null)"
             emit default_qdisc "${'$'}(cat /proc/sys/net/core/default_qdisc 2>/dev/null)"
+            emit tc_tool "${'$'}([ -n "${'$'}tc_bin" ] && echo 1 || echo 0)"
+            emit rndis_up "${'$'}(ip link show rndis0 2>/dev/null | grep -q 'state UP' && echo 1 || echo 0)"
+            emit rmnet_up "${'$'}(ip link show rmnet0 2>/dev/null | grep -qE 'UP|UNKNOWN' && echo 1 || echo 0)"
+            emit qdisc_rndis_cur "${'$'}(qdisc_of rndis0)"
+            emit qdisc_rmnet_cur "${'$'}(qdisc_of rmnet0)"
+            emit ctinfo_rndis "${'$'}(ctinfo_on rndis0)"
+            emit ctinfo_rmnet "${'$'}(ctinfo_on rmnet0)"
             emit qdisc_fq "${'$'}(has_config NET_SCH_FQ)"
             emit qdisc_fq_codel "${'$'}(has_config NET_SCH_FQ_CODEL)"
+            emit qdisc_fq_pie "${'$'}(has_config NET_SCH_FQ_PIE)"
             emit qdisc_cake "${'$'}(has_config NET_SCH_CAKE)"
             emit qdisc_pie "${'$'}(has_config NET_SCH_PIE)"
+            emit qdisc_codel "${'$'}(has_config NET_SCH_CODEL)"
+            emit qdisc_sfq "${'$'}(has_config NET_SCH_SFQ)"
             emit qdisc_tbf "${'$'}(has_config NET_SCH_TBF)"
             emit qdisc_hfsc "${'$'}(has_config NET_SCH_HFSC)"
             emit qdisc_drr "${'$'}(has_config NET_SCH_DRR)"
             emit qdisc_qfq "${'$'}(has_config NET_SCH_QFQ)"
+            emit qdisc_plug "${'$'}(has_config NET_SCH_PLUG)"
             emit qdisc_choke "${'$'}(has_config NET_SCH_CHOKE)"
             emit qdisc_sfb "${'$'}(has_config NET_SCH_SFB)"
             emit qdisc_dsmark "${'$'}(has_config NET_SCH_DSMARK)"
@@ -153,6 +223,9 @@ object KernelFeatureManager {
             emit usb_rtl8152 "${'$'}(has_config USB_RTL8152)"
             emit usb_ax88179 "${'$'}(has_config USB_NET_AX88179_178A)"
             emit usb_cdc_ncm "${'$'}(has_config USB_NET_CDC_NCM)"
+            emit usb_cfgfs_ncm "${'$'}(has_config USB_CONFIGFS_NCM)"
+            emit usb_f_ncm "${'$'}(has_config USB_F_NCM)"
+            emit usb_ncm_fn "${'$'}(ls /config/usb_gadget/g1/functions/ 2>/dev/null | grep -q '^ncm\.' && echo 1 || echo 0)"
             emit usb_rndis_host "${'$'}(has_config USB_NET_RNDIS_HOST)"
             emit usb_mass_storage "${'$'}(has_config USB_F_MASS_STORAGE)"
             emit usb_configfs_mass_storage "${'$'}(has_config USB_CONFIGFS_MASS_STORAGE)"
@@ -221,6 +294,32 @@ object KernelFeatureManager {
             emit tcp_notsent_lowat "${'$'}(cat /proc/sys/net/ipv4/tcp_notsent_lowat 2>/dev/null)"
             emit busy_poll "${'$'}(cat /proc/sys/net/core/busy_poll 2>/dev/null)"
             emit busy_read "${'$'}(cat /proc/sys/net/core/busy_read 2>/dev/null)"
+            emit act_ctinfo "${'$'}(has_config NET_ACT_CTINFO)"
+            emit act_connmark "${'$'}(has_config NET_ACT_CONNMARK)"
+            emit act_skbmod "${'$'}(has_config NET_ACT_SKBMOD)"
+            emit act_vlan "${'$'}(has_config NET_ACT_VLAN)"
+            emit cls_flow "${'$'}(has_config NET_CLS_FLOW)"
+            emit cls_route4 "${'$'}(has_config NET_CLS_ROUTE4)"
+            emit ematch_meta "${'$'}(has_config NET_EMATCH_META)"
+            emit ematch_ipset "${'$'}(has_config NET_EMATCH_IPSET)"
+            emit xt_connbytes "${'$'}(has_config NETFILTER_XT_MATCH_CONNBYTES)"
+            emit xt_recent "${'$'}(has_config NETFILTER_XT_MATCH_RECENT)"
+            emit xt_cgroup "${'$'}(has_config NETFILTER_XT_MATCH_CGROUP)"
+            emit cgroup_net_prio "${'$'}(has_config CGROUP_NET_PRIO)"
+            emit l3_master "${'$'}(has_config NET_L3_MASTER_DEV)"
+            emit net_vrf "${'$'}(has_config NET_VRF)"
+            emit nf_tables "${'$'}(has_config NF_TABLES)"
+            emit nft_ct "${'$'}(has_config NFT_CT)"
+            emit nft_compat "${'$'}(has_config NFT_COMPAT)"
+            emit bbr2 "${'$'}(has_config TCP_CONG_BBR2)"
+            emit tcp_ecn "${'$'}(cat /proc/sys/net/ipv4/tcp_ecn 2>/dev/null)"
+            emit tcp_ssai "${'$'}(cat /proc/sys/net/ipv4/tcp_slow_start_after_idle 2>/dev/null)"
+            emit tcp_tw_reuse "${'$'}(cat /proc/sys/net/ipv4/tcp_tw_reuse 2>/dev/null)"
+            emit tcp_fastopen "${'$'}(cat /proc/sys/net/ipv4/tcp_fastopen 2>/dev/null)"
+            emit tcp_mtu_probing "${'$'}(cat /proc/sys/net/ipv4/tcp_mtu_probing 2>/dev/null)"
+            emit tcp_syncookies "${'$'}(cat /proc/sys/net/ipv4/tcp_syncookies 2>/dev/null)"
+            emit connbytes_on "${'$'}(iptables -t mangle -S POSTROUTING 2>/dev/null | grep -q 'GNM_BULK_CS1' && echo 1 || echo 0)"
+            emit recent_on "${'$'}(iptables -S INPUT 2>/dev/null | grep -q 'GNM_FLOOD_GUARD' && echo 1 || echo 0)"
         """.trimIndent()
 
         val result = RootShell.run(script, timeoutSecs = 25)
@@ -242,15 +341,23 @@ object KernelFeatureManager {
             schedutilDownRateLimitUs = values["schedutil_down"]?.toIntOrNull(),
             syslimiterForceDisable = values["syslimiter"]?.toIntOrNull(),
             defaultQueueDiscipline = values["default_qdisc"].orEmpty().ifBlank { "Unknown" },
+            activeQdiscRndis = values["qdisc_rndis_cur"].orEmpty().ifBlank { "n/a" },
+            activeQdiscRmnet = values["qdisc_rmnet_cur"].orEmpty().ifBlank { "n/a" },
+            rndisUp = flag("rndis_up"),
+            rmnetUp = flag("rmnet_up"),
             qdiscs = buildSet {
                 if (flag("qdisc_fq")) add("fq")
                 if (flag("qdisc_fq_codel")) add("fq_codel")
+                if (flag("qdisc_fq_pie")) add("fq_pie")
                 if (flag("qdisc_cake")) add("cake")
                 if (flag("qdisc_pie")) add("pie")
+                if (flag("qdisc_codel")) add("codel")
+                if (flag("qdisc_sfq")) add("sfq")
                 if (flag("qdisc_tbf")) add("tbf")
                 if (flag("qdisc_hfsc")) add("hfsc")
                 if (flag("qdisc_drr")) add("drr")
                 if (flag("qdisc_qfq")) add("qfq")
+                if (flag("qdisc_plug")) add("plug")
                 if (flag("qdisc_choke")) add("choke")
                 if (flag("qdisc_sfb")) add("sfb")
                 if (flag("qdisc_dsmark")) add("dsmark")
@@ -272,6 +379,9 @@ object KernelFeatureManager {
             usbRtl8152Compiled = flag("usb_rtl8152"),
             usbAx88179Compiled = flag("usb_ax88179"),
             usbCdcNcmCompiled = flag("usb_cdc_ncm"),
+            usbConfigfsNcmCompiled = flag("usb_cfgfs_ncm"),
+            usbFNcmCompiled = flag("usb_f_ncm"),
+            usbNcmFunctionPresent = flag("usb_ncm_fn"),
             usbRndisHostCompiled = flag("usb_rndis_host"),
             usbMassStorageCompiled = flag("usb_mass_storage"),
             usbConfigfsMassStorageCompiled = flag("usb_configfs_mass_storage"),
@@ -332,10 +442,139 @@ object KernelFeatureManager {
                 else -> null
             },
             ethtoolAvailable = flag("ethtool_tool"),
+            tcAvailable = flag("tc_tool"),
             tcpNotsentLowat = values["tcp_notsent_lowat"]?.toLongOrNull(),
             busyPollUs = values["busy_poll"]?.toIntOrNull(),
-            busyReadUs = values["busy_read"]?.toIntOrNull()
+            busyReadUs = values["busy_read"]?.toIntOrNull(),
+            qdiscFqPieCompiled = flag("qdisc_fq_pie"),
+            qdiscPlugCompiled = flag("qdisc_plug"),
+            actCtinfoCompiled = flag("act_ctinfo"),
+            actConnmarkCompiled = flag("act_connmark"),
+            actSkbmodCompiled = flag("act_skbmod"),
+            actVlanCompiled = flag("act_vlan"),
+            clsFlowCompiled = flag("cls_flow"),
+            clsRoute4Compiled = flag("cls_route4"),
+            ematchMetaCompiled = flag("ematch_meta"),
+            ematchIpsetCompiled = flag("ematch_ipset"),
+            xtConnbytesCompiled = flag("xt_connbytes"),
+            xtRecentCompiled = flag("xt_recent"),
+            xtCgroupCompiled = flag("xt_cgroup"),
+            cgroupNetPrioCompiled = flag("cgroup_net_prio"),
+            netL3MasterCompiled = flag("l3_master"),
+            netVrfCompiled = flag("net_vrf"),
+            nfTablesCompiled = flag("nf_tables"),
+            nftCtCompiled = flag("nft_ct"),
+            nftCompatCompiled = flag("nft_compat"),
+            bbr2Compiled = flag("bbr2"),
+            tcpEcn = values["tcp_ecn"]?.toIntOrNull(),
+            tcpSlowStartAfterIdle = values["tcp_ssai"]?.toIntOrNull(),
+            tcpTwReuse = values["tcp_tw_reuse"]?.toIntOrNull(),
+            tcpFastOpen = values["tcp_fastopen"]?.toIntOrNull(),
+            tcpMtuProbing = values["tcp_mtu_probing"]?.toIntOrNull(),
+            tcpSynCookies = values["tcp_syncookies"]?.toIntOrNull(),
+            ctinfoActiveRndis = flag("ctinfo_rndis"),
+            ctinfoActiveRmnet = flag("ctinfo_rmnet"),
+            connbytesRuleActive = flag("connbytes_on"),
+            recentRuleActive = flag("recent_on")
         )
+    }
+
+    suspend fun setCongestionControl(cc: String): String = withContext(Dispatchers.IO) {
+        val clean = cc.trim().lowercase()
+        if (!SAFE_CC_REGEX.matches(clean)) return@withContext "Invalid congestion control name: $cc"
+        val res = RootShell.run(
+            "grep -qw '$clean' /proc/sys/net/ipv4/tcp_available_congestion_control || { echo '$clean is not available on this kernel.'; exit 2; }; " +
+                "mkdir -p '$PERSIST_DIR' && sysctl -w net.ipv4.tcp_congestion_control='$clean' && " +
+                "printf '%s\\n' '$clean' > '$PERSIST_DIR/tcp_cc_override'"
+        )
+        if (res.success) "TCP congestion control switched to $clean (persisted)." else res.output.ifBlank { "Failed to switch TCP CC to $clean." }
+    }
+
+    suspend fun setDefaultQdisc(qdisc: String): String = withContext(Dispatchers.IO) {
+        val clean = qdisc.trim().lowercase()
+        if (clean !in SUPPORTED_QDISCS) return@withContext "Unsupported default qdisc: $qdisc"
+        val res = RootShell.run(
+            "mkdir -p '$PERSIST_DIR' && sysctl -w net.core.default_qdisc='$clean' && " +
+                "printf '%s\\n' '$clean' > '$PERSIST_DIR/default_qdisc_override'"
+        )
+        if (res.success) "Default qdisc for new interfaces set to $clean." else res.output.ifBlank { "Failed to set default_qdisc=$clean." }
+    }
+
+    suspend fun setInterfaceQdisc(iface: String, qdisc: String): String = withContext(Dispatchers.IO) {
+        if (!SAFE_IFACE_REGEX.matches(iface)) return@withContext "Invalid interface: $iface"
+        val clean = qdisc.trim().lowercase()
+        if (clean !in SUPPORTED_QDISCS) return@withContext "Unsupported qdisc: $qdisc"
+        val args = when (clean) {
+            "fq_codel" -> "fq_codel target 3ms interval 40ms quantum 1514 ecn"
+            "fq_pie" -> "fq_pie target 15ms ecn"
+            "cake" -> "cake diffserv4 rtt 30ms nat"
+            else -> clean
+        }
+        val res = RootShell.run(
+            "tc_bin=\$(command -v tc 2>/dev/null || echo /system/bin/tc); " +
+                "[ -x \"\$tc_bin\" ] || { echo 'tc binary missing'; exit 2; }; " +
+                "ip link show '$iface' >/dev/null 2>&1 || { echo 'Interface $iface not found'; exit 3; }; " +
+                "\"\$tc_bin\" qdisc replace dev '$iface' root $args && " +
+                "\"\$tc_bin\" qdisc show dev '$iface' | head -n 1"
+        )
+        if (res.success) "$iface qdisc → ${res.output.ifBlank { clean }}" else "Failed on $iface ($clean): ${res.output}"
+    }
+
+    suspend fun setCtinfoRestore(iface: String, enabled: Boolean): String = withContext(Dispatchers.IO) {
+        if (!SAFE_IFACE_REGEX.matches(iface)) return@withContext "Invalid interface: $iface"
+        val cmd = if (enabled) {
+            "tc_bin=\$(command -v tc 2>/dev/null || echo /system/bin/tc); " +
+                "\"\$tc_bin\" qdisc replace dev '$iface' clsact 2>/dev/null || true; " +
+                "\"\$tc_bin\" filter del dev '$iface' ingress prio 10 2>/dev/null || true; " +
+                "\"\$tc_bin\" filter add dev '$iface' ingress prio 10 protocol ip matchall action ctinfo dscp 0xfc000000 0x02000000"
+        } else {
+            "tc_bin=\$(command -v tc 2>/dev/null || echo /system/bin/tc); " +
+                "\"\$tc_bin\" filter del dev '$iface' ingress prio 10 2>/dev/null || true"
+        }
+        val res = RootShell.run(cmd)
+        if (res.success) "act_ctinfo DSCP restore ${if (enabled) "enabled" else "disabled"} on $iface."
+        else "act_ctinfo failed on $iface: ${res.output}"
+    }
+
+    suspend fun setConnbytesBulkDeprioritize(enabled: Boolean): String = withContext(Dispatchers.IO) {
+        val cmd = if (enabled) {
+            "iptables -t mangle -D POSTROUTING -m connbytes --connbytes 5242880 --connbytes-dir both --connbytes-mode bytes -j DSCP --set-dscp-class CS1 -m comment --comment GNM_BULK_CS1 2>/dev/null || true; " +
+                "iptables -t mangle -A POSTROUTING -m connbytes --connbytes 5242880 --connbytes-dir both --connbytes-mode bytes -j DSCP --set-dscp-class CS1 -m comment --comment GNM_BULK_CS1"
+        } else {
+            "iptables -t mangle -D POSTROUTING -m connbytes --connbytes 5242880 --connbytes-dir both --connbytes-mode bytes -j DSCP --set-dscp-class CS1 -m comment --comment GNM_BULK_CS1 2>/dev/null || true"
+        }
+        val res = RootShell.run(cmd)
+        if (res.success) "connbytes bulk (>5 MB) DSCP CS1 deprioritization ${if (enabled) "enabled" else "disabled"}."
+        else "Requires CONFIG_NETFILTER_XT_MATCH_CONNBYTES=y (kernel v46): ${res.output}"
+    }
+
+    suspend fun setRecentFloodGuard(enabled: Boolean): String = withContext(Dispatchers.IO) {
+        val cmd = if (enabled) {
+            "iptables -D INPUT -p tcp --syn -m recent --name GNM_FLOOD_GUARD --set 2>/dev/null || true; " +
+                "iptables -D INPUT -p tcp --syn -m recent --name GNM_FLOOD_GUARD --update --seconds 10 --hitcount 60 -j DROP 2>/dev/null || true; " +
+                "iptables -I INPUT 1 -p tcp --syn -m recent --name GNM_FLOOD_GUARD --update --seconds 10 --hitcount 60 -j DROP && " +
+                "iptables -I INPUT 2 -p tcp --syn -m recent --name GNM_FLOOD_GUARD --set"
+        } else {
+            "iptables -D INPUT -p tcp --syn -m recent --name GNM_FLOOD_GUARD --update --seconds 10 --hitcount 60 -j DROP 2>/dev/null || true; " +
+                "iptables -D INPUT -p tcp --syn -m recent --name GNM_FLOOD_GUARD --set 2>/dev/null || true"
+        }
+        val res = RootShell.run(cmd)
+        if (res.success) "xt_recent SYN flood guard (60/10s) ${if (enabled) "enabled" else "disabled"}."
+        else "Requires CONFIG_NETFILTER_XT_MATCH_RECENT=y (kernel v46): ${res.output}"
+    }
+
+    suspend fun setSysctlInt(key: String, value: Int, label: String): String = withContext(Dispatchers.IO) {
+        val allowed = setOf(
+            "net.ipv4.tcp_ecn",
+            "net.ipv4.tcp_slow_start_after_idle",
+            "net.ipv4.tcp_tw_reuse",
+            "net.ipv4.tcp_fastopen",
+            "net.ipv4.tcp_mtu_probing",
+            "net.ipv4.tcp_syncookies"
+        )
+        if (key !in allowed) return@withContext "Blocked sysctl key: $key"
+        val res = RootShell.run("sysctl -w $key=$value")
+        if (res.success) "$label set to $value." else "Failed to set $key: ${res.output}"
     }
 
     suspend fun setDynamicFsync(enabled: Boolean): String = withContext(Dispatchers.IO) {
@@ -349,7 +588,7 @@ object KernelFeatureManager {
     suspend fun setTcpNotsentLowat(bytes: Long): String = withContext(Dispatchers.IO) {
         val clamped = bytes.coerceIn(16384L, 4294967295L)
         val result = RootShell.run(
-            "mkdir -p /data/adb/galaxy_suite_companion && sysctl -w net.ipv4.tcp_notsent_lowat=$clamped && printf '%s\\n' '$clamped' > /data/adb/galaxy_suite_companion/tcp_notsent_lowat_override"
+            "mkdir -p $PERSIST_DIR && sysctl -w net.ipv4.tcp_notsent_lowat=$clamped && printf '%s\\n' '$clamped' > $PERSIST_DIR/tcp_notsent_lowat_override"
         )
         if (result.success) "tcp_notsent_lowat set to $clamped bytes (persisted)." else "Failed to set tcp_notsent_lowat: ${result.output}"
     }
