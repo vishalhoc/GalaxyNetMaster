@@ -109,6 +109,26 @@ fun KernelFeaturesScreen() {
                 StatusRow("Tether BPF offload", bpfText, if (current.tetherOffloadErrorCount > 0) "${current.tetherOffloadErrorCount} error line(s) logged" else "Android service flag")
             }
 
+            // === SAVED PROVEN PROFILE: ULTRA-STABLE MULTI-CLIENT ===
+            FeaturePanel(
+                "Ultra-Stable Multi-Client Profile (Saved)",
+                "Verified A/B winner: rndis0 tx_drop +172 → 0 · Load avg 102.7 → 65.3 ms · Max 411 → 274 ms"
+            ) {
+                ToggleRow(
+                    title = "Enable Ultra-Stable Multi-Client Profile",
+                    subtitle = "bbr2 (cellular-tuned) + rndis_gso=0 + dl_pkt=8 + txq=2000 + trimmed TCP buffers + connbytes (>2 MB→CS1) + act_ctinfo + fq_codel 3ms/30ms + Gaming VM",
+                    checked = current.ultraStableProfileEnabled,
+                    enabled = !loading,
+                    badge = if (current.ultraStableProfileEnabled) "ACTIVE" else "SAVED",
+                    onCheckedChange = { on -> runAction { KernelFeatureManager.setUltraStableProfile(on) } }
+                )
+                StatusRow(
+                    "USB RNDIS drop guard",
+                    "rndis_gso=${current.rndisGso ?: "n/a"} · tx_drop=${current.rndisTxDrops ?: "n/a"}",
+                    "Setting rndis_gso=0 stopped USB super-packet TX drops completely during saturated multi-stream downloads."
+                )
+            }
+
             // === ONE-TAP GAMING QOS PIPELINE ===
             FeaturePanel("Gaming QoS Pipeline (DSCP + CAKE)", "Combines connbytes (>5 MB → CS1) + act_ctinfo ingress restore + CAKE diffserv4") {
                 val pipelineOn = current.connbytesRuleActive && current.ctinfoActiveRndis

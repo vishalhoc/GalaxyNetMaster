@@ -149,7 +149,11 @@ data class KernelFeatureSnapshot(
     val bbr2LossThresh: Int? = null,
     val bbr2Beta: Int? = null,
     val bbr2ProbeRttMs: Int? = null,
-    val bbr2MinRttWinSec: Int? = null
+    val bbr2MinRttWinSec: Int? = null,
+    // Ultra-Stable Multi-Client Gaming Profile
+    val ultraStableProfileEnabled: Boolean = false,
+    val rndisGso: Int? = null,
+    val rndisTxDrops: Long? = null
 )
 
 object KernelFeatureManager {
@@ -363,6 +367,9 @@ object KernelFeatureManager {
             emit bbr2_beta "${'$'}(cat /sys/module/tcp_bbr2/parameters/beta 2>/dev/null)"
             emit bbr2_probe_rtt "${'$'}(cat /sys/module/tcp_bbr2/parameters/probe_rtt_mode_ms 2>/dev/null)"
             emit bbr2_min_rtt "${'$'}(cat /sys/module/tcp_bbr2/parameters/min_rtt_win_sec 2>/dev/null)"
+            emit ultra_profile "${'$'}([ -f $PERSIST_DIR/ultra_stable_profile ] && [ \"${'$'}(cat $PERSIST_DIR/ultra_stable_profile 2>/dev/null)\" = '1' ] && echo 1 || echo 0)"
+            emit rndis_gso "${'$'}(cat /sys/module/u_ether/parameters/rndis_gso 2>/dev/null)"
+            emit rndis_tx_drop "${'$'}(cat /sys/class/net/rndis0/statistics/tx_dropped 2>/dev/null)"
         """.trimIndent()
 
         val result = RootShell.run(script, timeoutSecs = 25)
@@ -539,7 +546,10 @@ object KernelFeatureManager {
             bbr2LossThresh = values["bbr2_loss"]?.toIntOrNull(),
             bbr2Beta = values["bbr2_beta"]?.toIntOrNull(),
             bbr2ProbeRttMs = values["bbr2_probe_rtt"]?.toIntOrNull(),
-            bbr2MinRttWinSec = values["bbr2_min_rtt"]?.toIntOrNull()
+            bbr2MinRttWinSec = values["bbr2_min_rtt"]?.toIntOrNull(),
+            ultraStableProfileEnabled = flag("ultra_profile"),
+            rndisGso = values["rndis_gso"]?.toIntOrNull(),
+            rndisTxDrops = values["rndis_tx_drop"]?.toLongOrNull()
         )
     }
 
@@ -750,6 +760,89 @@ object KernelFeatureManager {
             "sysctl -w net.core.busy_poll=$clamped net.core.busy_read=$clamped"
         )
         if (result.success) "Busy poll/read set to $clamped µs." else "Failed to set busy_poll: ${result.output}"
+    }
+
+    suspend fun setUltraStableProfile(enabled: Boolean): String = withContext(Dispatchers.IO) {
+        val cmd = if (enabled) {
+            """
+            mkdir -p $PERSIST_DIR
+            tc_bin=$(command -v tc 2>/dev/null || echo /system/bin/tc)
+            sysctl -w \
+              net.ipv4.tcp_congestion_control=bbr2 \
+              net.ipv4.tcp_rmem="4096 131072 16777216" \
+              net.ipv4.tcp_wmem="4096 65536 8388608" \
+              net.ipv4.tcp_limit_output_bytes=131072 \
+              net.ipv4.tcp_notsent_lowat=65536 \
+              net.ipv4.tcp_autocorking=0 \
+              net.ipv4.tcp_slow_start_after_idle=0 \
+              net.ipv4.tcp_ecn=2 \
+              net.ipv4.tcp_fastopen=3 \
+              net.ipv4.tcp_mtu_probing=1 \
+              net.ipv4.tcp_tw_reuse=1 \
+              net.core.netdev_max_backlog=4096 \
+              net.core.netdev_budget=600 \
+              net.core.netdev_budget_usecs=4000 \
+              net.core.busy_poll=50 \
+              net.core.busy_read=50 \
+              net.core.default_qdisc=fq_codel \
+              vm.swappiness=10 \
+              vm.page-cluster=0 \
+              vm.vfs_cache_pressure=20 >/dev/null
+            echo 10 > /sys/module/tcp_bbr2/parameters/min_rtt_win_sec 2>/dev/null || true
+            echo 100 > /sys/module/tcp_bbr2/parameters/probe_rtt_mode_ms 2>/dev/null || true
+            echo 10 > /sys/module/tcp_bbr2/parameters/loss_thresh 2>/dev/null || true
+            echo Y > /sys/module/tcp_bbr2/parameters/ecn_enable 2>/dev/null || true
+            echo Y > /sys/module/tcp_bbr2/parameters/drain_to_target 2>/dev/null || true
+            echo 0 > /sys/module/u_ether/parameters/rndis_gso 2>/dev/null || true
+            echo 8 > /sys/module/usb_f_rndis/parameters/rndis_dl_max_pkt_per_xfer 2>/dev/null || true
+            echo 4 > /sys/module/usb_f_rndis/parameters/rndis_ul_max_pkt_per_xfer 2>/dev/null || true
+            ip link set dev rndis0 txqueuelen 2000 2>/dev/null || true
+            iptables -t mangle -D POSTROUTING -m connbytes --connbytes 2097152 --connbytes-dir both --connbytes-mode bytes -j DSCP --set-dscp-class CS1 -m comment --comment GNM_ULTRA_CS1 2>/dev/null || true
+            iptables -t mangle -A POSTROUTING -m connbytes --connbytes 2097152 --connbytes-dir both --connbytes-mode bytes -j DSCP --set-dscp-class CS1 -m comment --comment GNM_ULTRA_CS1
+            if ip link show rndis0 2>/dev/null | grep -q 'state UP'; then
+              "${'$'}tc_bin" qdisc replace dev rndis0 clsact 2>/dev/null || true
+              "${'$'}tc_bin" filter del dev rndis0 ingress prio 10 2>/dev/null || true
+              "${'$'}tc_bin" filter add dev rndis0 ingress prio 10 protocol ip matchall action ctinfo dscp 0xfc000000 0x02000000 2>/dev/null || true
+              "${'$'}tc_bin" qdisc replace dev rndis0 root fq_codel target 3ms interval 30ms quantum 1514 ecn 2>/dev/null || true
+            fi
+            printf '1\n' > $PERSIST_DIR/ultra_stable_profile
+            printf 'bbr2\n' > $PERSIST_DIR/tcp_cc_override
+            printf 'fq_codel\n' > $PERSIST_DIR/default_qdisc_override
+            printf '65536\n' > $PERSIST_DIR/tcp_notsent_lowat_override
+            printf 'dl_max_pkt=8\nul_max_pkt=4\nrndis_gso=0\ntx_wakeup_threshold=4\nqmult=64\n' > $PERSIST_DIR/rndis_tuning
+            echo "Ultra-Stable Multi-Client Profile ENABLED (bbr2, rndis_gso=0, zero-drop USB, connbytes+ctinfo, fq_codel 3ms/30ms)."
+            """.trimIndent()
+        } else {
+            """
+            tc_bin=$(command -v tc 2>/dev/null || echo /system/bin/tc)
+            sysctl -w \
+              net.ipv4.tcp_congestion_control=bbr \
+              net.ipv4.tcp_rmem="2097152 6291456 16777216" \
+              net.ipv4.tcp_wmem="512000 2097152 8388608" \
+              net.ipv4.tcp_limit_output_bytes=262144 \
+              net.ipv4.tcp_notsent_lowat=131072 \
+              net.core.netdev_max_backlog=8192 \
+              net.core.netdev_budget=1200 \
+              net.core.netdev_budget_usecs=8000 \
+              net.core.busy_poll=0 \
+              net.core.busy_read=0 >/dev/null
+            echo 1 > /sys/module/u_ether/parameters/rndis_gso 2>/dev/null || true
+            echo 4 > /sys/module/usb_f_rndis/parameters/rndis_dl_max_pkt_per_xfer 2>/dev/null || true
+            ip link set dev rndis0 txqueuelen 1000 2>/dev/null || true
+            iptables -t mangle -D POSTROUTING -m connbytes --connbytes 2097152 --connbytes-dir both --connbytes-mode bytes -j DSCP --set-dscp-class CS1 -m comment --comment GNM_ULTRA_CS1 2>/dev/null || true
+            "${'$'}tc_bin" filter del dev rndis0 ingress prio 10 2>/dev/null || true
+            if ip link show rndis0 2>/dev/null | grep -q 'state UP'; then
+              "${'$'}tc_bin" qdisc replace dev rndis0 root fq_codel target 3ms interval 40ms quantum 1514 ecn 2>/dev/null || true
+            fi
+            rm -f $PERSIST_DIR/ultra_stable_profile
+            printf 'bbr\n' > $PERSIST_DIR/tcp_cc_override
+            printf '131072\n' > $PERSIST_DIR/tcp_notsent_lowat_override
+            printf 'dl_max_pkt=4\nul_max_pkt=4\nrndis_gso=1\ntx_wakeup_threshold=4\nqmult=64\n' > $PERSIST_DIR/rndis_tuning
+            echo "Ultra-Stable Multi-Client Profile DISABLED (restored standard bbr + defaults)."
+            """.trimIndent()
+        }
+        val res = RootShell.run(cmd, timeoutSecs = 20)
+        res.output.ifBlank { if (res.success) "Profile updated." else "Profile update failed (exit ${res.exitCode})." }
     }
 
     suspend fun setConntrackTimestamp(enabled: Boolean): String = withContext(Dispatchers.IO) {
