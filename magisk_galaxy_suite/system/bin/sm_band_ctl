@@ -1,0 +1,473 @@
+#!/system/bin/sh
+# ==============================================================================
+# sm_band_ctl - Real Samsung ServiceMode (*#2263# / *#0011#) Modem Bridge
+# Device: Samsung Galaxy M32 5G (SM-M326B / M326BXXSCCYD2)
+# Talks directly to com.sec.android.RilServiceModeApp (no fake vendor props!)
+# ==============================================================================
+
+XML=/data/local/tmp/gnm_sm.xml
+SM_PKG=com.sec.android.RilServiceModeApp
+STATE_DIR=/data/adb/modem_master_state
+
+cleanup() {
+    rm -f "$XML" 2>/dev/null
+}
+trap cleanup EXIT
+
+ensure_awake() {
+    input keyevent 224 >/dev/null 2>&1 || true
+    wm dismiss-keyguard >/dev/null 2>&1 || true
+    if dumpsys window 2>/dev/null | grep -q "NotificationShade"; then
+        input swipe 360 1200 360 300 250 >/dev/null 2>&1 || true
+        sleep 0.4
+    fi
+}
+
+launch_code() {
+    code="$1"
+    ensure_awake
+    am force-stop "$SM_PKG" >/dev/null 2>&1 || true
+    sleep 0.45
+    am broadcast -a com.samsung.android.action.SECRET_CODE \
+        -d "android_secret_code://$code" -p "$SM_PKG" >/dev/null 2>&1
+    sleep 2.0
+}
+
+wait_for_ui_text() {
+    needle="$1"
+    tries=0
+    while [ "$tries" -lt 7 ]; do
+        if dump_ui && get_texts | grep -Fq "$needle"; then
+            return 0
+        fi
+        sleep 0.7
+        tries=$((tries + 1))
+    done
+    return 1
+}
+
+dump_ui() {
+    rm -f "$XML" 2>/dev/null
+    uiautomator dump "$XML" >/dev/null 2>&1
+    [ -s "$XML" ]
+}
+
+get_texts() {
+    grep -oE 'text="[^"]*"' "$XML" 2>/dev/null \
+        | sed -E 's/^text="(.*)"$/\1/' \
+        | sed 's/&lt;/</g; s/&gt;/>/g; s/&amp;/\&/g' \
+        | grep -v '^[[:space:]]*$'
+}
+
+tap_matching() {
+    pat="$1"
+    # If pat starts with ^ and ends with $, match whole text attribute exactly
+    case "$pat" in
+        ^*\$)
+            exact="${pat#^}"
+            exact="${exact%\$}"
+            regex="text=\"${exact}\"[^>]*bounds=\"\[[0-9]+,[0-9]+\]\[[0-9]+,[0-9]+\]\""
+            ;;
+        *)
+            regex="text=\"[^\"]*${pat}[^\"]*\"[^>]*bounds=\"\[[0-9]+,[0-9]+\]\[[0-9]+,[0-9]+\]\""
+            ;;
+    esac
+    bounds=$(grep -oE "$regex" "$XML" 2>/dev/null \
+        | head -n 1 \
+        | grep -oE '\[[0-9]+,[0-9]+\]\[[0-9]+,[0-9]+\]')
+    [ -z "$bounds" ] && return 1
+    eval "$(echo "$bounds" | sed -E 's/\[([0-9]+),([0-9]+)\]\[([0-9]+),([0-9]+)\]/x1=\1 y1=\2 x2=\3 y2=\4/')"
+    cx=$(( (x1 + x2) / 2 ))
+    cy=$(( (y1 + y2) / 2 ))
+    input tap "$cx" "$cy" >/dev/null 2>&1
+    sleep 0.95
+    return 0
+}
+
+menu_back() {
+    # Samsung ServiceMode on SM-M326B exits to launcher on KEYCODE_BACK (4).
+    # Use KEYCODE_MENU (82) -> tap "Back" (or More options overflow -> Back).
+    input keyevent 82 >/dev/null 2>&1
+    sleep 0.35
+    if dump_ui && tap_matching "^Back$"; then
+        sleep 0.25
+        return 0
+    fi
+    mb=$(grep -oE 'content-desc="More options"[^>]*bounds="\[[0-9]+,[0-9]+\]\[[0-9]+,[0-9]+\]"' "$XML" 2>/dev/null \
+        | head -n 1 | grep -oE '\[[0-9]+,[0-9]+\]\[[0-9]+,[0-9]+\]')
+    if [ -n "$mb" ]; then
+        eval "$(echo "$mb" | sed -E 's/\[([0-9]+),([0-9]+)\]\[([0-9]+),([0-9]+)\]/x1=\1 y1=\2 x2=\3 y2=\4/')"
+        input tap "$(( (x1 + x2) / 2 ))" "$(( (y1 + y2) / 2 ))" >/dev/null 2>&1
+        sleep 0.35
+        if dump_ui && tap_matching "^Back$"; then
+            sleep 0.25
+            return 0
+        fi
+    fi
+    return 1
+}
+
+tap_key_back_to_root() {
+    # Always step back via Samsung ServiceMode Menu -> Back until target is on screen.
+    target="$1"
+    i=0
+    while [ "$i" -lt 6 ]; do
+        if dump_ui && get_texts | grep -Fq "$target"; then
+            return 0
+        fi
+        menu_back || return 1
+        i=$((i + 1))
+    done
+    return 1
+}
+
+open_band_sim() {
+    slot="$1"
+    [ "$slot" = "1" ] && sim_num=2 || sim_num=1
+    launch_code "2263"
+    if ! wait_for_ui_text "BAND SELECTION SIM ${sim_num}"; then
+        launch_code "2263"
+        wait_for_ui_text "BAND SELECTION SIM ${sim_num}" || return 1
+    fi
+    tap_matching "\[${sim_num}\] BAND SELECTION SIM ${sim_num}" || return 1
+    wait_for_ui_text "Selected band element" || return 1
+    return 0
+}
+
+parse_selected_bands() {
+    slot="$1"
+    lines=$(get_texts)
+    gsm=""
+    wcdma=""
+    lte=""
+    nr=""
+    data_nw=""
+    cur=""
+    printf '%s\n' "$lines" | while IFS= read -r ln; do
+        t=$(printf '%s' "$ln" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+        case "$t" in
+            "< Selected band element >") cur="SEL" ;;
+            "< RF Support BAND >") cur="SUP" ;;
+            DATA\ SERVICE\ NW:*)
+                data_nw="${t#DATA SERVICE NW:}"
+                data_nw=$(printf '%s' "$data_nw" | sed 's/^[[:space:]]*//')
+                echo "DATA_NW=$data_nw"
+                ;;
+            GSM:*)
+                if [ "$cur" = "SEL" ]; then
+                    val=$(printf '%s' "${t#GSM:}" | xargs)
+                    echo "GSM_PART=$val"
+                fi
+                ;;
+            WCDMA:*)
+                if [ "$cur" = "SEL" ]; then
+                    val=$(printf '%s' "${t#WCDMA:}" | xargs)
+                    echo "WCDMA_PART=$val"
+                fi
+                ;;
+            LTE:*)
+                if [ "$cur" = "SEL" ]; then
+                    val=$(printf '%s' "${t#LTE:}" | xargs)
+                    echo "LTE_PART=$val"
+                fi
+                ;;
+            NR:*)
+                if [ "$cur" = "SEL" ]; then
+                    val=$(printf '%s' "${t#NR:}" | xargs)
+                    echo "NR_PART=$val"
+                fi
+                ;;
+        esac
+    done | awk -F= '
+        /^GSM_PART=/   { if ($2 != "") gsm = (gsm ? gsm " " : "") $2 }
+        /^WCDMA_PART=/ { if ($2 != "") wcdma = (wcdma ? wcdma " " : "") $2 }
+        /^LTE_PART=/   { if ($2 != "") lte = (lte ? lte " " : "") $2 }
+        /^NR_PART=/    { if ($2 != "") nr = (nr ? nr " " : "") $2 }
+        /^DATA_NW=/    { dnw = $2 }
+        END {
+            gsub(/ +/, ",", gsm); gsub(/ +/, ",", wcdma);
+            gsub(/ +/, ",", lte); gsub(/ +/, ",", nr);
+            print "SIM_SLOT=" slot
+            print "GSM=" gsm
+            print "WCDMA=" wcdma
+            print "LTE=" lte
+            print "NR=" nr
+            print "DATA_NW=" dnw
+        }
+    ' slot="$slot"
+}
+
+return_to_caller() {
+    caller="${1:-com.galaxynetmaster/.MainActivity}"
+    if [ -n "$caller" ]; then
+        am start -n "$caller" --activity-single-top >/dev/null 2>&1 || true
+    fi
+}
+
+cmd_read_bands() {
+    slot="${1:-0}"
+    return_pkg="$2"
+    if ! open_band_sim "$slot"; then
+        echo "ERROR=Could not open *#2263# SIM $((slot + 1)) Band Selection menu (unlock screen and try again)"
+        [ -n "$return_pkg" ] && return_to_caller "$return_pkg"
+        return 1
+    fi
+    echo "OK=1"
+    echo "SOURCE=ServiceMode *#2263#"
+    parse_selected_bands "$slot"
+    echo "SUP_GSM=850,900,1800,1900"
+    echo "SUP_WCDMA=1,2,4,5,8"
+    echo "SUP_LTE=1,2,3,4,5,7,8,12,17,20,26,28,38,40,41,66"
+    echo "SUP_NR=1,3,5,7,8,20,28,38,40,41,66,78"
+    # Close ServiceMode back to caller cleanly
+    am force-stop "$SM_PKG" >/dev/null 2>&1 || true
+    [ -n "$return_pkg" ] && return_to_caller "$return_pkg"
+    return 0
+}
+
+cmd_read_rf() {
+    slot="${1:-0}"
+    return_pkg="$2"
+    [ "$slot" = "1" ] && sim_num=2 || sim_num=1
+    launch_code "0011"
+    if ! wait_for_ui_text "SIM${sim_num} INFORMATION"; then
+        launch_code "0011"
+        wait_for_ui_text "SIM${sim_num} INFORMATION" || {
+            echo "ERROR=Could not open *#0011# SIM${sim_num} INFORMATION"
+            [ -n "$return_pkg" ] && return_to_caller "$return_pkg"
+            return 1
+        }
+    fi
+    tap_matching "SIM${sim_num} INFORMATION" || {
+        echo "ERROR=Could not tap *#0011# SIM${sim_num} INFORMATION"
+        [ -n "$return_pkg" ] && return_to_caller "$return_pkg"
+        return 1
+    }
+    sleep 1.4
+    if ! dump_ui; then
+        echo "ERROR=Could not read *#0011# SIM${sim_num} RF screen"
+        [ -n "$return_pkg" ] && return_to_caller "$return_pkg"
+        return 1
+    fi
+    echo "OK=1"
+    echo "SIM_SLOT=$slot"
+    echo "SOURCE=ServiceMode *#0011#"
+    get_texts | grep -v '^ServiceMode$'
+    am force-stop "$SM_PKG" >/dev/null 2>&1 || true
+    [ -n "$return_pkg" ] && return_to_caller "$return_pkg"
+    return 0
+}
+
+# Toggle a list of bands inside an open submenu that supports NEXT PAGE
+toggle_band_list() {
+    prefix="$1"   # "NR N", "LTE B", "WCDMA B", "GSM "
+    wanted_csv="$2"
+    [ -z "$wanted_csv" ] && return 0
+
+    wanted_norm=" $(echo "$wanted_csv" | tr ',' ' ' | xargs) "
+    remaining_csv="$wanted_norm"
+    page=1
+    while [ "$page" -le 5 ]; do
+        dump_ui || return 1
+        still=""
+        for b in $remaining_csv; do
+            label="${prefix}${b}"
+            bounds=$(grep -oE "text=\"[^\"]*\] ${label}( \(\*\))?\"[^>]*bounds=\"\[[0-9]+,[0-9]+\]\[[0-9]+,[0-9]+\]\"" "$XML" 2>/dev/null \
+                | head -n 1)
+            if [ -n "$bounds" ]; then
+                if echo "$bounds" | grep -q '(\*)'; then
+                    continue
+                fi
+                bxy=$(echo "$bounds" | grep -oE '\[[0-9]+,[0-9]+\]\[[0-9]+,[0-9]+\]')
+                eval "$(echo "$bxy" | sed -E 's/\[([0-9]+),([0-9]+)\]\[([0-9]+),([0-9]+)\]/x1=\1 y1=\2 x2=\3 y2=\4/')"
+                input tap "$(( (x1 + x2) / 2 ))" "$(( (y1 + y2) / 2 ))" >/dev/null 2>&1
+                sleep 0.45
+                dump_ui || return 1
+            else
+                still="$still $b"
+            fi
+        done
+        remaining_csv="$(echo "$still" | xargs)"
+        [ -z "$remaining_csv" ] && break
+        if tap_matching "NEXT PAGE"; then
+            page=$((page + 1))
+        else
+            break
+        fi
+    done
+    return 0
+}
+
+cmd_apply_bands() {
+    slot="${1:-0}"
+    nr_csv="$2"
+    lte_csv="$3"
+    wcdma_csv="$4"
+    gsm_csv="$5"
+    return_pkg="$6"
+
+    [ "$slot" = "1" ] && sim_num=2 || sim_num=1
+    root_header="BAND SELECTION - SIM ${sim_num}"
+
+    if ! open_band_sim "$slot"; then
+        echo "ERROR=Could not open *#2263# SIM ${sim_num} Band Selection menu"
+        [ -n "$return_pkg" ] && return_to_caller "$return_pkg"
+        return 1
+    fi
+
+    if [ "$nr_csv" = "ALL" ] && [ "$lte_csv" = "ALL" ]; then
+        if ! tap_matching "Select all bands"; then
+            echo "ERROR=Could not tap --Select all bands"
+            am force-stop "$SM_PKG" >/dev/null 2>&1 || true
+            [ -n "$return_pkg" ] && return_to_caller "$return_pkg"
+            return 1
+        fi
+        dump_ui || true
+        if ! tap_matching "Apply band configuration"; then
+            echo "ERROR=Could not tap --Apply band configuration"
+            am force-stop "$SM_PKG" >/dev/null 2>&1 || true
+            [ -n "$return_pkg" ] && return_to_caller "$return_pkg"
+            return 1
+        fi
+        sleep 1.2
+        dump_ui || true
+        echo "OK=1"
+        echo "ACTION=UNLOCK_ALL"
+        parse_selected_bands "$slot"
+        am force-stop "$SM_PKG" >/dev/null 2>&1 || true
+        [ -n "$return_pkg" ] && return_to_caller "$return_pkg"
+        return 0
+    fi
+
+    # 1. Clear all bands first
+    if ! tap_matching "Clear all bands"; then
+        echo "ERROR=Could not tap --Clear all bands"
+        am force-stop "$SM_PKG" >/dev/null 2>&1 || true
+        [ -n "$return_pkg" ] && return_to_caller "$return_pkg"
+        return 1
+    fi
+    sleep 0.5
+
+    # 2. Select NR bands (if requested)
+    if [ -n "$nr_csv" ]; then
+        if ! get_texts | grep -Fq "NR Band Preference"; then
+            dump_ui || true
+        fi
+        if tap_matching "NR Band Preference"; then
+            if [ "$nr_csv" = "ALL" ]; then
+                dump_ui && tap_matching "NR ALL"
+            else
+                toggle_band_list "NR N" "$nr_csv"
+            fi
+            tap_key_back_to_root "Apply band configuration" || true
+        fi
+    fi
+
+    # 3. Select LTE bands (if requested)
+    if [ -n "$lte_csv" ]; then
+        if ! get_texts | grep -Fq "LTE Band Preference"; then
+            dump_ui || true
+        fi
+        if tap_matching "LTE Band Preference"; then
+            if [ "$lte_csv" = "ALL" ]; then
+                dump_ui && tap_matching "LTE ALL"
+            else
+                toggle_band_list "LTE B" "$lte_csv"
+            fi
+            tap_key_back_to_root "Apply band configuration" || true
+        fi
+    fi
+
+    # 4. Select WCDMA bands (if requested)
+    if [ -n "$wcdma_csv" ]; then
+        dump_ui || true
+        if tap_matching "WCDMA Band Preference"; then
+            if [ "$wcdma_csv" = "ALL" ]; then
+                dump_ui && tap_matching "WCDMA ALL"
+            else
+                toggle_band_list "WCDMA B" "$wcdma_csv"
+            fi
+            tap_key_back_to_root "Apply band configuration" || true
+        fi
+    fi
+
+    # 5. Select GSM bands (if requested)
+    if [ -n "$gsm_csv" ]; then
+        dump_ui || true
+        if tap_matching "GSM Band Preference"; then
+            if [ "$gsm_csv" = "ALL" ]; then
+                dump_ui && tap_matching "GSM ALL"
+            else
+                toggle_band_list "GSM " "$gsm_csv"
+            fi
+            tap_key_back_to_root "Apply band configuration" || true
+        fi
+    fi
+
+    # 6. Verify we are back at root and check selected bands before applying
+    if ! tap_key_back_to_root "Apply band configuration"; then
+        echo "ERROR=Did not return to *#2263# root screen; aborted before applying"
+        am force-stop "$SM_PKG" >/dev/null 2>&1 || true
+        [ -n "$return_pkg" ] && return_to_caller "$return_pkg"
+        return 1
+    fi
+
+    dump_ui || true
+    selected_report=$(parse_selected_bands "$slot")
+
+    # Safety check: never apply an EMPTY band table (would lose all cellular service!)
+    sel_nr=$(printf '%s\n' "$selected_report" | sed -n 's/^NR=//p')
+    sel_lte=$(printf '%s\n' "$selected_report" | sed -n 's/^LTE=//p')
+    sel_wcdma=$(printf '%s\n' "$selected_report" | sed -n 's/^WCDMA=//p')
+    sel_gsm=$(printf '%s\n' "$selected_report" | sed -n 's/^GSM=//p')
+    if [ -z "$sel_nr" ] && [ -z "$sel_lte" ] && [ -z "$sel_wcdma" ] && [ -z "$sel_gsm" ]; then
+        echo "ERROR=Aborted: selected band list was empty after toggling (no change applied to modem)"
+        am force-stop "$SM_PKG" >/dev/null 2>&1 || true
+        [ -n "$return_pkg" ] && return_to_caller "$return_pkg"
+        return 1
+    fi
+
+    # 7. Apply band configuration directly to M326B modem!
+    if ! tap_matching "Apply band configuration"; then
+        echo "ERROR=Could not tap --Apply band configuration"
+        am force-stop "$SM_PKG" >/dev/null 2>&1 || true
+        [ -n "$return_pkg" ] && return_to_caller "$return_pkg"
+        return 1
+    fi
+    sleep 1.2
+
+    echo "OK=1"
+    echo "ACTION=APPLY"
+    printf '%s\n' "$selected_report"
+    am force-stop "$SM_PKG" >/dev/null 2>&1 || true
+    [ -n "$return_pkg" ] && return_to_caller "$return_pkg"
+    return 0
+}
+
+action="$1"
+shift 2>/dev/null || true
+
+case "$action" in
+    open-band)
+        launch_code "2263"
+        ;;
+    open-rf)
+        launch_code "0011"
+        ;;
+    open-main)
+        launch_code "27663368378"
+        ;;
+    read-bands)
+        cmd_read_bands "${1:-0}" "$2"
+        ;;
+    read-rf)
+        cmd_read_rf "${1:-0}" "$2"
+        ;;
+    apply-bands)
+        cmd_apply_bands "${1:-0}" "$2" "$3" "$4" "$5" "$6"
+        ;;
+    *)
+        echo "Usage: sm_band_ctl <open-band|open-rf|open-main|read-bands|read-rf|apply-bands> ..."
+        exit 2
+        ;;
+esac

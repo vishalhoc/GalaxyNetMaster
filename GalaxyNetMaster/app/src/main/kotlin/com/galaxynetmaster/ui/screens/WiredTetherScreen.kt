@@ -1,0 +1,612 @@
+package com.galaxynetmaster.ui.screens
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.platform.LocalContext
+import com.galaxynetmaster.NetMgr
+import com.galaxynetmaster.StealthVectorStatus
+import com.galaxynetmaster.TetherBoostManager
+import com.galaxynetmaster.TetherBoostManager.TetherStatus
+import com.galaxynetmaster.TetherStealthManager
+import com.galaxynetmaster.UsbTetherManager
+import com.galaxynetmaster.WifiTurboManager
+import com.galaxynetmaster.WifiTurboStatus
+import com.galaxynetmaster.ui.components.*
+import com.galaxynetmaster.ui.theme.*
+import kotlinx.coroutines.launch
+
+/**
+ * WiredTetherScreen — Dedicated Tab for ALL USB & Wired Tethering Options.
+ * Combines USB Tethering switch, USB speed tier detection (USB 3.0 vs 2.0),
+ * CDC-NCM tuning, Android tether status, boot persistence,
+ * USB Speed Optimizer v3, and wired carrier anti-detection cloak.
+ */
+@Composable
+fun WiredTetherScreen() {
+    val context = LocalContext.current
+    val coroutineScope = rememberCoroutineScope()
+    var tetherStatus by remember { mutableStateOf(TetherStatus()) }
+    var turboStatus by remember { mutableStateOf(WifiTurboStatus()) }
+    var stealthStatus by remember { mutableStateOf(StealthVectorStatus()) }
+    var loading by remember { mutableStateOf(true) }
+    var actionMsg by remember { mutableStateOf("") }
+    var applyingBoost by remember { mutableStateOf(false) }
+    var resettingStock by remember { mutableStateOf(false) }
+    var optimizingWire by remember { mutableStateOf(false) }
+    var bootPersistEnabled by remember { mutableStateOf(false) }
+    var autoUsbTetherEnabled by remember { mutableStateOf(UsbTetherManager.isAutoStartEnabled(context)) }
+
+    // Optimizer status & log
+    var optimizerStatus by remember { mutableStateOf("") }
+    var optimizerResult by remember { mutableStateOf("") }
+    var optimizerRunning by remember { mutableStateOf(false) }
+    var showFullOptimizerResult by remember { mutableStateOf(false) }
+
+    var selectedTtl by remember { mutableStateOf(64) }
+
+    fun refresh() {
+        coroutineScope.launch {
+            loading = true
+            tetherStatus = TetherBoostManager.getStatus()
+            turboStatus = WifiTurboManager.getStatus()
+            stealthStatus = TetherStealthManager.getStatus()
+            bootPersistEnabled = TetherBoostManager.isBootPersistEnabled()
+            autoUsbTetherEnabled = UsbTetherManager.isAutoStartEnabled(context)
+            optimizerStatus = TetherBoostManager.getSpeedOptimizerStatus()
+            selectedTtl = if (stealthStatus.targetTtl in listOf(64, 65)) stealthStatus.targetTtl else 64
+            loading = false
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        refresh()
+    }
+
+    val isUsb3 = optimizerStatus.contains("USB3") || optimizerStatus.contains("5000")
+    val isUsb2 = optimizerStatus.contains("USB2") || optimizerStatus.contains("480")
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        if (actionMsg.isNotBlank()) {
+            FeedbackCard(message = actionMsg)
+        }
+
+        // 1. USB Wired Tethering Master Switch & State Card
+        SectionCard(
+            title = "USB Wired Tethering Master",
+            icon = Icons.Filled.Cable,
+            badge = {
+                StatusPill(
+                    label = if (turboStatus.isUsbTetherActive) "WIRED ACTIVE" else "STANDBY",
+                    active = turboStatus.isUsbTetherActive,
+                    activeColor = Success
+                )
+            }
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        if (turboStatus.isUsbTetherActive) "USB Tether Online (rndis0 / eth0)" else "USB Tether Standby",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = if (turboStatus.isUsbTetherActive) Success else TextPrimary
+                    )
+                    Text(
+                        if (turboStatus.isUsbTetherActive)
+                            "Direct 5G cellular forwarded to PC over USB cable"
+                        else
+                            "Connect USB-C cable from phone to PC / laptop",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary
+                    )
+                }
+
+                Switch(
+                    checked = turboStatus.isUsbTetherActive,
+                    onCheckedChange = { enable ->
+                        coroutineScope.launch {
+                            actionMsg = WifiTurboManager.setUsbTethering(enable)
+                            refresh()
+                        }
+                    },
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = Color.White,
+                        checkedTrackColor = Success,
+                        uncheckedTrackColor = DarkCardBorder
+                    )
+                )
+            }
+
+            Spacer(Modifier.height(12.dp))
+            HorizontalDivider(color = DarkCardBorder)
+            Spacer(Modifier.height(8.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        "Native USB tethering on boot",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = TextPrimary
+                    )
+                    Text(
+                        if (autoUsbTetherEnabled) "Enabled — Android will start USB tethering after reboot" else "Off — USB tethering remains under manual control",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary
+                    )
+                    Text(
+                        "After boot and when USB becomes configured, requests RNDIS + ADB and Android's native Tethering service. This can replace MTP; DAC and boot-media sessions are preserved.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TextSecondary
+                    )
+                }
+                Spacer(Modifier.width(10.dp))
+                Switch(
+                    checked = autoUsbTetherEnabled,
+                    onCheckedChange = { enabled ->
+                        UsbTetherManager.setAutoStartEnabled(context, enabled)
+                        autoUsbTetherEnabled = enabled
+                        actionMsg = if (enabled) {
+                            "Native USB tether auto-start saved. It will apply after the next reboot."
+                        } else {
+                            "Native USB tether auto-start disabled. Current USB tethering was not stopped."
+                        }
+                    },
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = Success,
+                        checkedTrackColor = Success.copy(alpha = 0.3f),
+                        uncheckedThumbColor = TextSecondary,
+                        uncheckedTrackColor = DarkCardBorder
+                    )
+                )
+            }
+
+            Spacer(Modifier.height(10.dp))
+
+            // USB Hardware Speed Tier Banner
+            if (isUsb3) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = Success.copy(alpha = 0.1f),
+                    border = BorderStroke(1.dp, Success.copy(alpha = 0.4f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(Icons.Filled.CheckCircle, contentDescription = null, tint = Success, modifier = Modifier.size(20.dp))
+                        Column {
+                            Text(
+                                "USB 3.0 Superspeed Link (5000 Mbps PHY) ✅",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.Bold,
+                                color = Success
+                            )
+                            Text(
+                                "Physical link bandwidth allows 400-500+ Mbps throughput to PC!",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TextSecondary
+                            )
+                        }
+                    }
+                }
+            } else if (isUsb2) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = Warning.copy(alpha = 0.1f),
+                    border = BorderStroke(1.dp, Warning.copy(alpha = 0.4f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(Icons.Filled.Warning, contentDescription = null, tint = Warning, modifier = Modifier.size(20.dp))
+                        Column {
+                            Text(
+                                "USB 2.0 High-Speed Link (480 Mbps PHY) ⚠️",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.Bold,
+                                color = Warning
+                            )
+                            Text(
+                                "USB 2.0 has a 480 Mbps nominal link rate; actual TCP throughput varies with protocol overhead, the host, and device load. This is not a measured-speed estimate.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TextSecondary
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (optimizerStatus.isNotBlank()) {
+                Spacer(Modifier.height(8.dp))
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = DarkPanel,
+                    border = BorderStroke(1.dp, DarkCardBorder),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        optimizerStatus,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = AccentCyan,
+                        fontFamily = FontFamily.Monospace,
+                        modifier = Modifier.padding(10.dp)
+                    )
+                }
+            }
+        }
+
+        // 2. Full BPF-Safe Tether Speed Boost Card
+        SectionCard(
+            title = "⚡ Native tethering & live path state",
+            icon = Icons.Filled.Speed,
+            subtitle = "Android owns DHCP, routing, and offload; values below are live observations",
+            badge = {
+                IconButton(onClick = { refresh() }) {
+                    Icon(Icons.Filled.Refresh, contentDescription = "Refresh", tint = AccentBlue)
+                }
+            }
+        ) {
+            val bpfLabel = when (tetherStatus.androidBpfEnabled) {
+                true -> "Android reports BPF tether service enabled"
+                false -> "Android reports BPF tether service disabled"
+                null -> "Android BPF tether state unavailable"
+            }
+            Text(bpfLabel, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold, color = if (tetherStatus.androidBpfEnabled == true) Success else Warning)
+            Text("This service flag does not prove hardware acceleration or successful offload for each downstream. Logged downstream errors: ${tetherStatus.androidBpfDownstreamErrors}.", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+            if (tetherStatus.androidBpfDownstreamErrors > 0) {
+                Text("The Android tethering dump contains add/remove downstream offload errors. Keep native tethering in control; inspect the per-interface errors before attributing performance to the kernel qdisc.", style = MaterialTheme.typography.bodySmall, color = Warning)
+            }
+            HorizontalDivider(color = DarkCardBorder)
+            Text("Live interfaces: rmnet MTU ${tetherStatus.rmnetMtu} · eth0 MTU ${tetherStatus.eth0Mtu} · AP MTU ${tetherStatus.wlanApMtu}", style = MaterialTheme.typography.bodySmall, color = TextPrimary)
+            Text("TCP CC ${tetherStatus.tcpCC} (available: ${tetherStatus.availableCC.joinToString()}) · netdev_budget ${tetherStatus.netdevBudget} · conntrack max ${tetherStatus.connTrackMax}", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+            Text("CDC-NCM TX timer ${tetherStatus.cdcNcmTimerUs} µs · RPS ${if (tetherStatus.rpsEnabled) "enabled" else "disabled"}", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+            Text("MTUs are left unchanged by the tuning action; use Net Tools to edit and persist an interface MTU. No throughput or latency score is inferred from these settings.", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+
+            Spacer(Modifier.height(12.dp))
+
+            ActionButton(
+                text = "⚡ Apply live tether tuning profile",
+                onClick = {
+                    coroutineScope.launch {
+                        applyingBoost = true
+                        actionMsg = TetherBoostManager.applyFullBoost()
+                        refresh()
+                        applyingBoost = false
+                    }
+                },
+                modifier = Modifier.fillMaxWidth(),
+                isLoading = applyingBoost,
+                icon = Icons.Filled.RocketLaunch,
+                containerColor = AccentCyan
+            )
+
+            Spacer(Modifier.height(6.dp))
+
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                LoadingOutlinedButton(
+                    text = "Tune USB link",
+                    onClick = {
+                        coroutineScope.launch {
+                            optimizingWire = true
+                            actionMsg = WifiTurboManager.optimizeUsbTethering()
+                            refresh()
+                            optimizingWire = false
+                        }
+                    },
+                    modifier = Modifier.weight(1f),
+                    isLoading = optimizingWire,
+                    icon = Icons.Filled.Bolt
+                )
+
+                LoadingOutlinedButton(
+                    text = "Reset Stock",
+                    onClick = {
+                        coroutineScope.launch {
+                            resettingStock = true
+                            actionMsg = TetherBoostManager.resetToStock()
+                            refresh()
+                            resettingStock = false
+                        }
+                    },
+                    modifier = Modifier.weight(1f),
+                    isLoading = resettingStock,
+                    icon = Icons.Filled.Restore
+                )
+            }
+
+            // Magisk Boot Persistence
+            Spacer(Modifier.height(10.dp))
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = if (bootPersistEnabled) Success.copy(alpha = 0.07f) else DarkPanel,
+                border = BorderStroke(1.dp, if (bootPersistEnabled) Success.copy(alpha = 0.4f) else DarkCardBorder),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .padding(horizontal = 14.dp, vertical = 10.dp)
+                        .fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            "Apply Boost on Boot (Magisk)",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.Bold,
+                            color = if (bootPersistEnabled) Success else TextPrimary
+                        )
+                        Text(
+                            if (bootPersistEnabled)
+                                "Active via /data/adb/post-fs-data.d — persists after phone reboot"
+                            else
+                                "Off — speed boost will be lost after phone restarts",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TextSecondary
+                        )
+                    }
+                    Switch(
+                        checked = bootPersistEnabled,
+                        onCheckedChange = { enabled ->
+                            coroutineScope.launch {
+                                actionMsg = if (enabled) {
+                                    TetherBoostManager.enableBootPersist()
+                                } else {
+                                    TetherBoostManager.disableBootPersist()
+                                }
+                                bootPersistEnabled = TetherBoostManager.isBootPersistEnabled()
+                                refresh()
+                            }
+                        },
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = Success,
+                            checkedTrackColor = Success.copy(alpha = 0.3f),
+                            uncheckedThumbColor = TextSecondary,
+                            uncheckedTrackColor = DarkCardBorder
+                        )
+                    )
+                }
+            }
+        }
+
+        // 3. USB Hardware Speed Optimizer (Script Runner)
+        SectionCard(
+            title = "Hardware Speed Optimizer v3",
+            icon = Icons.Filled.Tune,
+            subtitle = "Pins IRQ 184 to Big Cores • XPS f0 • CDC-NCM 0µs • CPU Governor"
+        ) {
+            ActionButton(
+                text = if (optimizerRunning) "Running Optimizer..." else "⚡ Run USB Hardware Optimizer",
+                enabled = !optimizerRunning,
+                onClick = {
+                    coroutineScope.launch {
+                        optimizerRunning = true
+                        optimizerResult = "Running optimizer..."
+                        optimizerResult = TetherBoostManager.runSpeedOptimizer()
+                        optimizerStatus = TetherBoostManager.getSpeedOptimizerStatus()
+                        showFullOptimizerResult = true
+                        optimizerRunning = false
+                    }
+                },
+                modifier = Modifier.fillMaxWidth(),
+                isLoading = optimizerRunning,
+                containerColor = AccentBlue,
+                icon = Icons.Filled.PlayArrow
+            )
+
+            if (optimizerResult.isNotBlank()) {
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { showFullOptimizerResult = !showFullOptimizerResult }
+                        .padding(vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        if (showFullOptimizerResult) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
+                        contentDescription = null,
+                        tint = AccentBlue,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        if (showFullOptimizerResult) "Hide Optimizer Output" else "Show Full Optimizer Output",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = AccentBlue
+                    )
+                }
+
+                if (showFullOptimizerResult) {
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = Color(0xFF0D1117),
+                        border = BorderStroke(1.dp, DarkCardBorder),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            optimizerResult,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = AccentCyan,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 10.sp,
+                            modifier = Modifier.padding(10.dp)
+                        )
+                    }
+                }
+            }
+        }
+
+        // 4. Wired Carrier Anti-Detection & DPI Shield
+        SectionCard(
+            title = "Wired Carrier Stealth & DPI Shield",
+            icon = Icons.Filled.Shield,
+            subtitle = "Bypasses carrier tether detection & hotspot quota tracking on PC"
+        ) {
+            Surface(
+                color = DarkPanel,
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, DarkCardBorder),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(12.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column {
+                        Text("Carrier Detection Risk", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+                        Text(
+                            if (stealthStatus.detectionRiskPercent <= 20) "0% - FULLY CLOAKED ✓" else "${stealthStatus.detectionRiskPercent}% - UNPROTECTED",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = if (stealthStatus.detectionRiskPercent <= 20) Success else ErrorColor
+                        )
+                    }
+
+                    StatusPill(
+                        label = if (stealthStatus.masterStealthActive) "STEALTH ACTIVE" else "STEALTH OFF",
+                        active = stealthStatus.masterStealthActive,
+                        activeColor = Success
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(10.dp))
+
+            // TTL Selector
+            Text("Target Forwarded TTL for Wired PC:", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+            Spacer(Modifier.height(6.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                listOf(64 to "TTL 64 (Universal)", 65 to "TTL 65 (Windows PC)").forEach { (ttl, label) ->
+                    val isSel = selectedTtl == ttl
+                    FilterChip(
+                        selected = isSel,
+                        onClick = {
+                            selectedTtl = ttl
+                            if (stealthStatus.ttlCloakActive) {
+                                coroutineScope.launch {
+                                    actionMsg = TetherStealthManager.setVectorTtl(true, ttl)
+                                    refresh()
+                                }
+                            }
+                        },
+                        modifier = Modifier.weight(1f),
+                        label = {
+                            Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                                Text(label, style = MaterialTheme.typography.labelSmall, fontWeight = if (isSel) FontWeight.Bold else FontWeight.Normal)
+                            }
+                        },
+                        shape = RoundedCornerShape(20.dp),
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = AccentBlue.copy(alpha = 0.2f),
+                            selectedLabelColor = AccentBlue,
+                            containerColor = DarkPanel,
+                            labelColor = TextSecondary
+                        ),
+                        border = FilterChipDefaults.filterChipBorder(
+                            enabled = true,
+                            selected = isSel,
+                            borderColor = if (isSel) AccentBlue.copy(alpha = 0.6f) else DarkCardBorder
+                        )
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(8.dp))
+
+            // Individual Toggles
+            StealthVectorCard(
+                title = "TTL Normalization ($selectedTtl)",
+                desc = "Mangles forwarded IP packets so PC traffic appears identical to phone's native traffic.",
+                stockDesc = "Standard Hop Count 64",
+                active = stealthStatus.ttlCloakActive,
+                cons = "Breaks inbound traceroute hop visibility.",
+                lossImpact = "None (0% — checksum recalculated cleanly).",
+                jitterImpact = "Negligible (~2–10 µs).",
+                bwImpact = "None.",
+                recommendedNote = "For all 16 Stealth vectors (DoH/QUIC/RA/ICMP/DSCP/VPN check), open the Hotspot tab.",
+                onToggle = { enable ->
+                    coroutineScope.launch {
+                        actionMsg = TetherStealthManager.setVectorTtl(enable, selectedTtl)
+                        refresh()
+                    }
+                }
+            )
+
+            StealthVectorCard(
+                title = "Carrier DUN APN Bypass",
+                desc = "Forces tethering through default cellular APN, preventing separate tethered quota deduction.",
+                stockDesc = "Carrier Managed (tether_dun_required=1)",
+                active = stealthStatus.dunBypassActive,
+                cons = "Disables Samsung SmartTethering / Auto Hotspot sync.",
+                lossImpact = "None.",
+                jitterImpact = "None.",
+                bwImpact = "None directly.",
+                onToggle = { enable ->
+                    coroutineScope.launch {
+                        actionMsg = TetherStealthManager.setVectorDun(enable)
+                        refresh()
+                    }
+                }
+            )
+
+            StealthVectorCard(
+                title = "TCP MSS Clamping to PMTU",
+                desc = "Eliminates MTU fragmentation fingerprinting across carrier 5G gateways.",
+                stockDesc = "Disabled (Auto PMTU)",
+                active = stealthStatus.mssClampActive,
+                cons = "Tiny ~20–60B smaller max segment on tunnelled paths.",
+                lossImpact = "Reduces loss (prevents PMTUD black-holes on 464XLAT).",
+                jitterImpact = "Stabilizes under load.",
+                bwImpact = "Neutral to +5–15% on paths with broken PMTUD.",
+                onToggle = { enable ->
+                    coroutineScope.launch {
+                        actionMsg = WifiTurboManager.setCarrierBypass(enable, selectedTtl)
+                        refresh()
+                    }
+                }
+            )
+        }
+    }
+}

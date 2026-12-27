@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+*.bak
+*.tmp
+*~
+.DS_Store
+Thumbs.db
+*.log
+.gradle/
+build/
+local.properties
+*.apk
+*.jks
+*.keystore
+release/
+ziHRX64T

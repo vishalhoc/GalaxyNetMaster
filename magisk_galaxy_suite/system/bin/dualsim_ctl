@@ -1,0 +1,2 @@
+#!/system/bin/sh
+exec /data/adb/dualsim_balancer/dualsim_ctl "$@"

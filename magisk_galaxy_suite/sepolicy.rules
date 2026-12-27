@@ -1,0 +1,15 @@
+allow magisk tty_device chr_file { read write open ioctl getattr };
+allow priv_app tty_device chr_file { read write open ioctl getattr };
+allow shell tty_device chr_file { read write open ioctl getattr };
+allow system_server tty_device chr_file { read write open ioctl getattr };
+allow untrusted_app vendor_default_prop read;
+allow priv_app vendor_default_prop read;
+allow priv_app iphonesubinfo_service service_manager find;
+allow priv_app phone_service service_manager find;
+allow magisk sysfs chr_file { read write open ioctl getattr };
+allow magisk sysfs_thermal dir { search read open };
+allow magisk sysfs_thermal file { read write open getattr };
+allow magisk sysfs_net dir { search read open };
+allow magisk sysfs_net file { read write open getattr };
+allow magisk sysfs_batteryinfo dir { search read open };
+allow magisk sysfs_batteryinfo file { read write open getattr };
