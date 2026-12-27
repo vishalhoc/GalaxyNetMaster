@@ -44,6 +44,9 @@ data class KernelFeatureSnapshot(
     val usbLoop0BackingFile: String = "",
     val zramCompressor: String = "Unavailable",
     val zramDisksizeBytes: Long? = null,
+    val vmSwappiness: Int? = null,
+    val vmPageCluster: Int? = null,
+    val vmVfsCachePressure: Int? = null,
     val wireguardCompiled: Boolean = false,
     val wireguardToolAvailable: Boolean = false,
     val ipvsCompiled: Boolean = false,
@@ -93,6 +96,12 @@ data class KernelFeatureSnapshot(
     val conntrackTimestampEnabled: Boolean? = null,
     val ethtoolAvailable: Boolean = false,
     val tcAvailable: Boolean = false,
+    val nftToolAvailable: Boolean = false,
+    val dropwatchToolAvailable: Boolean = false,
+    val bpftoolAvailable: Boolean = false,
+    val ss7ToolAvailable: Boolean = false,
+    val bridgeToolAvailable: Boolean = false,
+    val ipsetToolAvailable: Boolean = false,
     val tcpNotsentLowat: Long? = null,
     val busyPollUs: Int? = null,
     val busyReadUs: Int? = null,
@@ -127,7 +136,20 @@ data class KernelFeatureSnapshot(
     val ctinfoActiveRndis: Boolean = false,
     val ctinfoActiveRmnet: Boolean = false,
     val connbytesRuleActive: Boolean = false,
-    val recentRuleActive: Boolean = false
+    val recentRuleActive: Boolean = false,
+    // v47 BBRv1 & BBRv2 live runtime parameters
+    val bbr1ParamsWritable: Boolean = false,
+    val bbr1MinRttWinSec: Int? = null,
+    val bbr1ProbeRttMs: Int? = null,
+    val bbr1CwndMinTarget: Int? = null,
+    val bbr1CwndGain: Int? = null,
+    val bbr2ParamsWritable: Boolean = false,
+    val bbr2EcnEnable: Boolean = false,
+    val bbr2DrainToTarget: Boolean = false,
+    val bbr2LossThresh: Int? = null,
+    val bbr2Beta: Int? = null,
+    val bbr2ProbeRttMs: Int? = null,
+    val bbr2MinRttWinSec: Int? = null
 )
 
 object KernelFeatureManager {
@@ -189,6 +211,12 @@ object KernelFeatureManager {
             emit syslimiter "${'$'}(cat /proc/perfmgr/syslimiter/syslimiter_force_disable 2>/dev/null)"
             emit default_qdisc "${'$'}(cat /proc/sys/net/core/default_qdisc 2>/dev/null)"
             emit tc_tool "${'$'}([ -n "${'$'}tc_bin" ] && echo 1 || echo 0)"
+            emit nft_tool "${'$'}(command -v nft >/dev/null 2>&1 && echo 1 || echo 0)"
+            emit dropwatch_tool "${'$'}(command -v dropwatch >/dev/null 2>&1 && echo 1 || echo 0)"
+            emit bpftool_tool "${'$'}(command -v bpftool >/dev/null 2>&1 && echo 1 || echo 0)"
+            emit ss7_tool "${'$'}(command -v ss7 >/dev/null 2>&1 && echo 1 || echo 0)"
+            emit bridge_tool "${'$'}(command -v bridge >/dev/null 2>&1 && echo 1 || echo 0)"
+            emit ipset_tool "${'$'}(command -v ipset >/dev/null 2>&1 && echo 1 || echo 0)"
             emit rndis_up "${'$'}(ip link show rndis0 2>/dev/null | grep -q 'state UP' && echo 1 || echo 0)"
             emit rmnet_up "${'$'}(ip link show rmnet0 2>/dev/null | grep -qE 'UP|UNKNOWN' && echo 1 || echo 0)"
             emit qdisc_rndis_cur "${'$'}(qdisc_of rndis0)"
@@ -235,6 +263,9 @@ object KernelFeatureManager {
             emit usb_loop0_backing "${'$'}(cat /sys/block/loop0/loop/backing_file 2>/dev/null)"
             emit zram_compressor "${'$'}(cat /sys/block/zram0/comp_algorithm 2>/dev/null)"
             emit zram_disksize "${'$'}(cat /sys/block/zram0/disksize 2>/dev/null)"
+            emit vm_swappiness "${'$'}(cat /proc/sys/vm/swappiness 2>/dev/null)"
+            emit vm_page_cluster "${'$'}(cat /proc/sys/vm/page-cluster 2>/dev/null)"
+            emit vm_vfs_cache "${'$'}(cat /proc/sys/vm/vfs_cache_pressure 2>/dev/null)"
             emit wireguard "${'$'}(has_config WIREGUARD)"
             emit wg_tool "${'$'}(command -v wg >/dev/null 2>&1 && echo 1 || echo 0)"
             emit ipvs "${'$'}(has_config IP_VS)"
@@ -320,6 +351,18 @@ object KernelFeatureManager {
             emit tcp_syncookies "${'$'}(cat /proc/sys/net/ipv4/tcp_syncookies 2>/dev/null)"
             emit connbytes_on "${'$'}(iptables -t mangle -S POSTROUTING 2>/dev/null | grep -q 'GNM_BULK_CS1' && echo 1 || echo 0)"
             emit recent_on "${'$'}(iptables -S INPUT 2>/dev/null | grep -q 'GNM_FLOOD_GUARD' && echo 1 || echo 0)"
+            emit bbr1_w "${'$'}([ -w /sys/module/tcp_bbr/parameters/min_rtt_win_sec ] && echo 1 || echo 0)"
+            emit bbr1_min_rtt "${'$'}(cat /sys/module/tcp_bbr/parameters/min_rtt_win_sec 2>/dev/null)"
+            emit bbr1_probe_rtt "${'$'}(cat /sys/module/tcp_bbr/parameters/probe_rtt_mode_ms 2>/dev/null)"
+            emit bbr1_cwnd_min "${'$'}(cat /sys/module/tcp_bbr/parameters/cwnd_min_target 2>/dev/null)"
+            emit bbr1_cwnd_gain "${'$'}(cat /sys/module/tcp_bbr/parameters/cwnd_gain 2>/dev/null)"
+            emit bbr2_w "${'$'}([ -w /sys/module/tcp_bbr2/parameters/loss_thresh ] && echo 1 || echo 0)"
+            emit bbr2_ecn "${'$'}(cat /sys/module/tcp_bbr2/parameters/ecn_enable 2>/dev/null)"
+            emit bbr2_drain "${'$'}(cat /sys/module/tcp_bbr2/parameters/drain_to_target 2>/dev/null)"
+            emit bbr2_loss "${'$'}(cat /sys/module/tcp_bbr2/parameters/loss_thresh 2>/dev/null)"
+            emit bbr2_beta "${'$'}(cat /sys/module/tcp_bbr2/parameters/beta 2>/dev/null)"
+            emit bbr2_probe_rtt "${'$'}(cat /sys/module/tcp_bbr2/parameters/probe_rtt_mode_ms 2>/dev/null)"
+            emit bbr2_min_rtt "${'$'}(cat /sys/module/tcp_bbr2/parameters/min_rtt_win_sec 2>/dev/null)"
         """.trimIndent()
 
         val result = RootShell.run(script, timeoutSecs = 25)
@@ -391,6 +434,9 @@ object KernelFeatureManager {
             usbLoop0BackingFile = values["usb_loop0_backing"].orEmpty(),
             zramCompressor = values["zram_compressor"].orEmpty().ifBlank { "Unavailable" },
             zramDisksizeBytes = values["zram_disksize"]?.toLongOrNull(),
+            vmSwappiness = values["vm_swappiness"]?.toIntOrNull(),
+            vmPageCluster = values["vm_page_cluster"]?.toIntOrNull(),
+            vmVfsCachePressure = values["vm_vfs_cache"]?.toIntOrNull(),
             wireguardCompiled = flag("wireguard"),
             wireguardToolAvailable = flag("wg_tool"),
             ipvsCompiled = flag("ipvs"),
@@ -443,6 +489,12 @@ object KernelFeatureManager {
             },
             ethtoolAvailable = flag("ethtool_tool"),
             tcAvailable = flag("tc_tool"),
+            nftToolAvailable = flag("nft_tool"),
+            dropwatchToolAvailable = flag("dropwatch_tool"),
+            bpftoolAvailable = flag("bpftool_tool"),
+            ss7ToolAvailable = flag("ss7_tool"),
+            bridgeToolAvailable = flag("bridge_tool"),
+            ipsetToolAvailable = flag("ipset_tool"),
             tcpNotsentLowat = values["tcp_notsent_lowat"]?.toLongOrNull(),
             busyPollUs = values["busy_poll"]?.toIntOrNull(),
             busyReadUs = values["busy_read"]?.toIntOrNull(),
@@ -475,7 +527,19 @@ object KernelFeatureManager {
             ctinfoActiveRndis = flag("ctinfo_rndis"),
             ctinfoActiveRmnet = flag("ctinfo_rmnet"),
             connbytesRuleActive = flag("connbytes_on"),
-            recentRuleActive = flag("recent_on")
+            recentRuleActive = flag("recent_on"),
+            bbr1ParamsWritable = flag("bbr1_w"),
+            bbr1MinRttWinSec = values["bbr1_min_rtt"]?.toIntOrNull(),
+            bbr1ProbeRttMs = values["bbr1_probe_rtt"]?.toIntOrNull(),
+            bbr1CwndMinTarget = values["bbr1_cwnd_min"]?.toIntOrNull(),
+            bbr1CwndGain = values["bbr1_cwnd_gain"]?.toIntOrNull(),
+            bbr2ParamsWritable = flag("bbr2_w"),
+            bbr2EcnEnable = values["bbr2_ecn"].equals("Y", true) || values["bbr2_ecn"] == "1",
+            bbr2DrainToTarget = values["bbr2_drain"].equals("Y", true) || values["bbr2_drain"] == "1",
+            bbr2LossThresh = values["bbr2_loss"]?.toIntOrNull(),
+            bbr2Beta = values["bbr2_beta"]?.toIntOrNull(),
+            bbr2ProbeRttMs = values["bbr2_probe_rtt"]?.toIntOrNull(),
+            bbr2MinRttWinSec = values["bbr2_min_rtt"]?.toIntOrNull()
         )
     }
 
@@ -488,6 +552,93 @@ object KernelFeatureManager {
                 "printf '%s\\n' '$clean' > '$PERSIST_DIR/tcp_cc_override'"
         )
         if (res.success) "TCP congestion control switched to $clean (persisted)." else res.output.ifBlank { "Failed to switch TCP CC to $clean." }
+    }
+
+    suspend fun setBbrParam(module: String, param: String, value: String): String = withContext(Dispatchers.IO) {
+        val allowedBbr1 = setOf("min_rtt_win_sec", "probe_rtt_mode_ms", "cwnd_min_target", "cwnd_gain", "high_gain", "drain_gain")
+        val allowedBbr2 = setOf("ecn_enable", "drain_to_target", "loss_thresh", "beta", "probe_rtt_mode_ms", "min_rtt_win_sec")
+        val ok = (module == "tcp_bbr" && param in allowedBbr1) || (module == "tcp_bbr2" && param in allowedBbr2)
+        if (!ok) return@withContext "Blocked BBR param: $module/$param"
+        val path = "/sys/module/$module/parameters/$param"
+        val res = RootShell.run("[ -w '$path' ] || { echo '$path not writable (requires kernel v47 for BBRv1)'; exit 2; }; printf '%s\\n' '$value' > '$path' && echo \"$param=$(cat '$path')\"")
+        if (res.success) "$module: ${res.output}" else res.output.ifBlank { "Failed writing $param" }
+    }
+
+    suspend fun applyBbrPreset(preset: String): String = withContext(Dispatchers.IO) {
+        val cmd = when (preset) {
+            "gaming" -> "for kv in tcp_bbr/min_rtt_win_sec=10 tcp_bbr/probe_rtt_mode_ms=25 tcp_bbr/cwnd_min_target=8 tcp_bbr2/min_rtt_win_sec=10 tcp_bbr2/probe_rtt_mode_ms=100 tcp_bbr2/loss_thresh=10 tcp_bbr2/ecn_enable=Y tcp_bbr2/drain_to_target=Y; do f=/sys/module/\${kv%=*}; f=\${f%/*}/parameters/\${f##*/}; [ -w \"\$f\" ] && printf '%s\\n' \"\${kv#*=}\" > \"\$f\"; done; echo 'Applied Low-Latency Cellular BBR preset.'"
+            "throughput" -> "for kv in tcp_bbr/min_rtt_win_sec=25 tcp_bbr/probe_rtt_mode_ms=30 tcp_bbr/cwnd_min_target=16 tcp_bbr2/min_rtt_win_sec=20 tcp_bbr2/probe_rtt_mode_ms=200 tcp_bbr2/loss_thresh=5 tcp_bbr2/ecn_enable=N tcp_bbr2/drain_to_target=Y; do f=/sys/module/\${kv%=*}; f=\${f%/*}/parameters/\${f##*/}; [ -w \"\$f\" ] && printf '%s\\n' \"\${kv#*=}\" > \"\$f\"; done; echo 'Applied Max Throughput BBR preset.'"
+            else -> return@withContext "Unknown BBR preset: $preset"
+        }
+        RootShell.run(cmd).output.ifBlank { "Preset $preset applied." }
+    }
+
+    suspend fun setGamingQosPipeline(enabled: Boolean): String = withContext(Dispatchers.IO) {
+        val cmd = if (enabled) {
+            """
+            tc_bin=$(command -v tc 2>/dev/null || echo /system/bin/tc)
+            iptables -t mangle -D POSTROUTING -m connbytes --connbytes 5242880 --connbytes-dir both --connbytes-mode bytes -j DSCP --set-dscp-class CS1 -m comment --comment GNM_BULK_CS1 2>/dev/null || true
+            iptables -t mangle -A POSTROUTING -m connbytes --connbytes 5242880 --connbytes-dir both --connbytes-mode bytes -j DSCP --set-dscp-class CS1 -m comment --comment GNM_BULK_CS1
+            if ip link show rndis0 2>/dev/null | grep -q 'state UP'; then
+              "${'$'}tc_bin" qdisc replace dev rndis0 root cake diffserv4 rtt 30ms nat 2>/dev/null || "${'$'}tc_bin" qdisc replace dev rndis0 root fq_codel target 3ms interval 40ms quantum 1514 ecn
+              "${'$'}tc_bin" qdisc replace dev rndis0 clsact 2>/dev/null || true
+              "${'$'}tc_bin" filter del dev rndis0 ingress prio 10 2>/dev/null || true
+              "${'$'}tc_bin" filter add dev rndis0 ingress prio 10 protocol ip matchall action ctinfo dscp 0xfc000000 0x02000000 2>/dev/null || true
+            fi
+            echo "Gaming QoS pipeline ENABLED (connbytes >5MB→CS1 + ctinfo + CAKE diffserv4)."
+            """.trimIndent()
+        } else {
+            """
+            tc_bin=$(command -v tc 2>/dev/null || echo /system/bin/tc)
+            iptables -t mangle -D POSTROUTING -m connbytes --connbytes 5242880 --connbytes-dir both --connbytes-mode bytes -j DSCP --set-dscp-class CS1 -m comment --comment GNM_BULK_CS1 2>/dev/null || true
+            "${'$'}tc_bin" filter del dev rndis0 ingress prio 10 2>/dev/null || true
+            if ip link show rndis0 2>/dev/null | grep -q 'state UP'; then
+              "${'$'}tc_bin" qdisc replace dev rndis0 root fq_codel target 3ms interval 40ms quantum 1514 ecn 2>/dev/null || true
+            fi
+            echo "Gaming QoS pipeline DISABLED (restored clean fq_codel)."
+            """.trimIndent()
+        }
+        val res = RootShell.run(cmd)
+        res.output.ifBlank { if (res.success) "Gaming QoS updated." else "Gaming QoS failed (exit ${res.exitCode})." }
+    }
+
+    suspend fun setVmProfile(gaming: Boolean): String = withContext(Dispatchers.IO) {
+        val cmd = if (gaming) {
+            "sysctl -w vm.swappiness=10 vm.page-cluster=0 vm.vfs_cache_pressure=20"
+        } else {
+            "sysctl -w vm.swappiness=60 vm.page-cluster=0 vm.vfs_cache_pressure=100"
+        }
+        val res = RootShell.run(cmd)
+        if (res.success) "VM profile set to ${if (gaming) "Low-Jitter Gaming (10/0/20)" else "Android Balanced (60/0/100)"}." else res.output
+    }
+
+    suspend fun prepareUsbNcmFunction(): String = withContext(Dispatchers.IO) {
+        val res = RootShell.run(
+            "if [ -d /config/usb_gadget/g1/functions/ncm.gs0 ]; then echo 'ncm.gs0 already exists in configfs.'; " +
+                "elif mkdir /config/usb_gadget/g1/functions/ncm.gs0 2>/dev/null; then echo 'Created /config/usb_gadget/g1/functions/ncm.gs0 (ADB/RNDIS untouched). Windows 11 UsbNcm switch requires init.usb.rc binding or manual symlink.'; " +
+                "else echo 'Could not create ncm.gs0 in configfs (permission or vendor lock).'; fi"
+        )
+        res.output.ifBlank { "USB NCM probe completed." }
+    }
+
+    suspend fun runDiagnosticsReport(): String = withContext(Dispatchers.IO) {
+        val res = RootShell.run(
+            """
+            tc_bin=$(command -v tc 2>/dev/null || echo /system/bin/tc)
+            echo "Kernel: $(uname -r)"
+            echo "BUG/Oops/Panic in live dmesg: $(dmesg | grep -cE 'BUG:|Oops:|Kernel panic' || true)"
+            echo "eth_start_xmit spam: $(dmesg | grep -c 'eth_start_xmit' || true)"
+            echo "pstore console-ramoops: $([ -r /sys/fs/pstore/console-ramoops ] && wc -c < /sys/fs/pstore/console-ramoops || echo 0) bytes"
+            for i in rmnet0 rndis0 swlan0; do
+              if ip link show "${'$'}i" >/dev/null 2>&1; then
+                st=$("${'$'}tc_bin" -s qdisc show dev "${'$'}i" 2>/dev/null | head -n 2 | tr '\n' ' ')
+                echo "${'$'}i: ${'$'}st"
+              fi
+            done
+            """.trimIndent(),
+            timeoutSecs = 15
+        )
+        res.output.ifBlank { "Diagnostics returned no output." }
     }
 
     suspend fun setDefaultQdisc(qdisc: String): String = withContext(Dispatchers.IO) {
@@ -545,7 +696,7 @@ object KernelFeatureManager {
         }
         val res = RootShell.run(cmd)
         if (res.success) "connbytes bulk (>5 MB) DSCP CS1 deprioritization ${if (enabled) "enabled" else "disabled"}."
-        else "Requires CONFIG_NETFILTER_XT_MATCH_CONNBYTES=y (kernel v46): ${res.output}"
+        else "Requires CONFIG_NETFILTER_XT_MATCH_CONNBYTES=y: ${res.output}"
     }
 
     suspend fun setRecentFloodGuard(enabled: Boolean): String = withContext(Dispatchers.IO) {
@@ -560,7 +711,7 @@ object KernelFeatureManager {
         }
         val res = RootShell.run(cmd)
         if (res.success) "xt_recent SYN flood guard (60/10s) ${if (enabled) "enabled" else "disabled"}."
-        else "Requires CONFIG_NETFILTER_XT_MATCH_RECENT=y (kernel v46): ${res.output}"
+        else "Requires CONFIG_NETFILTER_XT_MATCH_RECENT=y: ${res.output}"
     }
 
     suspend fun setSysctlInt(key: String, value: Int, label: String): String = withContext(Dispatchers.IO) {

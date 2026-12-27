@@ -26,6 +26,7 @@ fun KernelFeaturesScreen() {
     var snapshot by remember { mutableStateOf<KernelFeatureSnapshot?>(null) }
     var loading by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf("") }
+    var diagReport by remember { mutableStateOf("") }
     var confirmEnableFsync by remember { mutableStateOf(false) }
 
     fun refresh() {
@@ -70,7 +71,7 @@ fun KernelFeaturesScreen() {
         ) {
             Column(Modifier.weight(1f)) {
                 Text("Kernel Features & Live Controls", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = TextPrimary)
-                Text("Live switches for Points 1–3 · /proc/config.gz verified", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+                Text("v47 Pro controls · BBR/BBR2 tuner · Gaming QoS · /proc/config.gz", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
             }
             IconButton(onClick = ::refresh, enabled = !loading) {
                 if (loading) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = AccentCyan)
@@ -89,7 +90,7 @@ fun KernelFeaturesScreen() {
                 StatusRow("Kernel", current.kernelRelease, "uname -r")
                 StatusRow("Root context", current.rootContext, "Root shell security context")
                 StatusRow("Kernel config", if (current.configAvailable) "Readable" else "Unavailable", "/proc/config.gz")
-                StatusRow("TCP congestion control", current.currentCongestionControl, "Available: ${current.availableCongestionControls.joinToString().ifBlank { "not reported" }}")
+                StatusRow("TCP congestion control", current.currentCongestionControl, "${current.availableCongestionControls.size} compiled algorithms")
                 val schedRates = if (current.schedutilUpRateLimitUs != null && current.schedutilDownRateLimitUs != null) {
                     "up ${current.schedutilUpRateLimitUs} µs · down ${current.schedutilDownRateLimitUs} µs"
                 } else "Unavailable"
@@ -108,7 +109,20 @@ fun KernelFeaturesScreen() {
                 StatusRow("Tether BPF offload", bpfText, if (current.tetherOffloadErrorCount > 0) "${current.tetherOffloadErrorCount} error line(s) logged" else "Android service flag")
             }
 
-            // === LIVE TCP CONGESTION CONTROL SWITCHER (Point 2 + BBRv2) ===
+            // === ONE-TAP GAMING QOS PIPELINE ===
+            FeaturePanel("Gaming QoS Pipeline (DSCP + CAKE)", "Combines connbytes (>5 MB → CS1) + act_ctinfo ingress restore + CAKE diffserv4") {
+                val pipelineOn = current.connbytesRuleActive && current.ctinfoActiveRndis
+                ToggleRow(
+                    title = "Enable Gaming QoS Pipeline",
+                    subtitle = "Prioritizes small game/voice UDP packets over heavy downloads on rndis0",
+                    checked = pipelineOn,
+                    enabled = !loading && current.xtConnbytesCompiled && current.actCtinfoCompiled,
+                    badge = if (!current.xtConnbytesCompiled || !current.actCtinfoCompiled) "Requires v46+" else null,
+                    onCheckedChange = { on -> runAction { KernelFeatureManager.setGamingQosPipeline(on) } }
+                )
+            }
+
+            // === LIVE TCP CONGESTION CONTROL SWITCHER ===
             FeaturePanel("TCP Congestion Control (Live Switch)", "Tap any compiled algorithm to switch immediately & persist") {
                 if (current.availableCongestionControls.isEmpty()) {
                     Text("No algorithms reported by kernel.", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
@@ -128,14 +142,54 @@ fun KernelFeaturesScreen() {
                         }
                     }
                     Text(
-                        "Tip: bbr (v1) is best all-round default · bbr2 adds loss/ECN backoff · veno/cdg/vegas/lp unlock in kernel v46.",
+                        "bbr = best all-round · bbr2 = loss/ECN backoff · veno = wireless loss · cdg/vegas = delay-based · lp = background.",
                         style = MaterialTheme.typography.labelSmall,
                         color = TextSecondary
                     )
                 }
             }
 
-            // === LIVE QDISC / SCHEDULER SWITCHER (Point 1 + FQ-PIE + CAKE) ===
+            // === LIVE BBRv1 & BBRv2 PARAMETER TUNER (v47) ===
+            FeaturePanel("BBRv1 & BBRv2 Live Parameter Tuner", "Adjust live /sys/module/tcp_bbr*/parameters/ without rebuilding kernel") {
+                StatusRow(
+                    "BBRv1 params",
+                    if (current.bbr1ParamsWritable) "Writable" else "Requires v47",
+                    "min_rtt_win ${current.bbr1MinRttWinSec ?: "n/a"}s · probe_rtt ${current.bbr1ProbeRttMs ?: "n/a"}ms · cwnd_min ${current.bbr1CwndMinTarget ?: "n/a"} · gain ${current.bbr1CwndGain ?: "n/a"}"
+                )
+                StatusRow(
+                    "BBRv2 params",
+                    if (current.bbr2ParamsWritable) "Writable" else "Unavailable",
+                    "min_rtt_win ${current.bbr2MinRttWinSec ?: "n/a"}s · probe_rtt ${current.bbr2ProbeRttMs ?: "n/a"}ms · loss_thresh ${current.bbr2LossThresh ?: "n/a"} · beta ${current.bbr2Beta ?: "n/a"}"
+                )
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    OutlinedButton(
+                        onClick = { runAction { KernelFeatureManager.applyBbrPreset("gaming") } },
+                        enabled = !loading && (current.bbr1ParamsWritable || current.bbr2ParamsWritable),
+                        modifier = Modifier.weight(1f)
+                    ) { Text("Low-Latency Preset", style = MaterialTheme.typography.labelSmall) }
+                    OutlinedButton(
+                        onClick = { runAction { KernelFeatureManager.applyBbrPreset("throughput") } },
+                        enabled = !loading && (current.bbr1ParamsWritable || current.bbr2ParamsWritable),
+                        modifier = Modifier.weight(1f)
+                    ) { Text("Throughput Preset", style = MaterialTheme.typography.labelSmall) }
+                }
+                ToggleRow(
+                    title = "BBRv2 ECN response (ecn_enable)",
+                    subtitle = "Lets BBRv2 back off cleanly on ECN CE marks before packet drops",
+                    checked = current.bbr2EcnEnable,
+                    enabled = !loading && current.bbr2ParamsWritable,
+                    onCheckedChange = { on -> runAction { KernelFeatureManager.setBbrParam("tcp_bbr2", "ecn_enable", if (on) "Y" else "N") } }
+                )
+                ToggleRow(
+                    title = "BBRv2 drain_to_target",
+                    subtitle = "Drains Startup queue cleanly to 1x BDP instead of leaving bufferbloat",
+                    checked = current.bbr2DrainToTarget,
+                    enabled = !loading && current.bbr2ParamsWritable,
+                    onCheckedChange = { on -> runAction { KernelFeatureManager.setBbrParam("tcp_bbr2", "drain_to_target", if (on) "Y" else "N") } }
+                )
+            }
+
+            // === LIVE QDISC / SCHEDULER SWITCHER ===
             FeaturePanel("Packet Schedulers / Qdisc (Live Switch)", "Default: ${current.defaultQueueDiscipline} · rndis0: ${current.activeQdiscRndis} · rmnet0: ${current.activeQdiscRmnet}") {
                 val quickQdiscs = listOf("fq_codel", "fq_pie", "cake", "fq", "pie", "hfsc", "drr", "qfq").filter {
                     it == "fq_codel" || it in current.qdiscs
@@ -191,7 +245,7 @@ fun KernelFeaturesScreen() {
                 }
             }
 
-            // === LIVE RUNTIME FEATURE SWITCHES (Points 1, 2, 3) ===
+            // === LIVE RUNTIME FEATURE SWITCHES ===
             FeaturePanel("Runtime Feature Switches", "Real root toggles — unavailable options show exact kernel requirement") {
                 ToggleRow(
                     title = "act_ctinfo DSCP restore (rndis0 ingress)",
@@ -203,7 +257,7 @@ fun KernelFeaturesScreen() {
                 )
                 ToggleRow(
                     title = "connbytes bulk deprioritize (>5 MB → CS1)",
-                    subtitle = "Marks heavy flows >5 MB as CS1 so game/voice UDP stays in priority tins",
+                    subtitle = "Marks heavy flows >5 MB as CS1 so game/voice UDP stays ahead",
                     checked = current.connbytesRuleActive,
                     enabled = !loading && current.xtConnbytesCompiled,
                     badge = if (!current.xtConnbytesCompiled) "Kernel v46" else null,
@@ -211,7 +265,7 @@ fun KernelFeaturesScreen() {
                 )
                 ToggleRow(
                     title = "xt_recent SYN flood guard (60 / 10 s)",
-                    subtitle = "Dynamically drops bursty SYN scans/floods on hotspot/tether input",
+                    subtitle = "Drops bursty SYN scans/floods on hotspot/tether input",
                     checked = current.recentRuleActive,
                     enabled = !loading && current.xtRecentCompiled,
                     badge = if (!current.xtRecentCompiled) "Kernel v46" else null,
@@ -227,7 +281,7 @@ fun KernelFeaturesScreen() {
                 )
                 ToggleRow(
                     title = "TCP ECN (pairs with BBRv2 & FQ-PIE)",
-                    subtitle = "0 = off · 2 = accept incoming ECN (recommended for cellular/BBRv2)",
+                    subtitle = "0 = off · 2 = accept incoming ECN",
                     checked = (current.tcpEcn ?: 0) > 0,
                     enabled = !loading && current.tcpEcn != null,
                     badge = current.tcpEcn?.let { "mode $it" },
@@ -242,7 +296,7 @@ fun KernelFeaturesScreen() {
                 )
                 ToggleRow(
                     title = "TCP Fast Open (client + server)",
-                    subtitle = "Saves 1 RTT on repeat HTTPS/game connections (value 3 vs 0)",
+                    subtitle = "Saves 1 RTT on repeat HTTPS/game connections (3 vs 0)",
                     checked = (current.tcpFastOpen ?: 0) == 3,
                     enabled = !loading && current.tcpFastOpen != null,
                     onCheckedChange = { on -> runAction { KernelFeatureManager.setSysctlInt("net.ipv4.tcp_fastopen", if (on) 3 else 0, "tcp_fastopen") } }
@@ -274,17 +328,69 @@ fun KernelFeaturesScreen() {
                         onClick = { runAction { KernelFeatureManager.setTcpNotsentLowat(if (lowLat) 4294967295L else 131072L) } },
                         enabled = !loading,
                         modifier = Modifier.weight(1f)
-                    ) {
-                        Text(if (lowLat) "Lowat: 128 KB" else "Set Lowat 128 KB", style = MaterialTheme.typography.labelSmall)
-                    }
+                    ) { Text(if (lowLat) "Lowat: 128 KB" else "Set Lowat 128 KB", style = MaterialTheme.typography.labelSmall) }
                     val bpOn = (current.busyPollUs ?: 0) > 0
                     OutlinedButton(
                         onClick = { runAction { KernelFeatureManager.setBusyPoll(if (bpOn) 0 else 50) } },
                         enabled = !loading,
                         modifier = Modifier.weight(1f)
-                    ) {
-                        Text(if (bpOn) "Busy Poll: ${current.busyPollUs}µs" else "Enable Busy Poll", style = MaterialTheme.typography.labelSmall)
-                    }
+                    ) { Text(if (bpOn) "Busy Poll: ${current.busyPollUs}µs" else "Enable Busy Poll", style = MaterialTheme.typography.labelSmall) }
+                }
+            }
+
+            // === ZRAM & VM JITTER TUNING ===
+            FeaturePanel("ZRAM & VM Memory Latency", "Compressor: ${current.zramCompressor} · Size: ${current.zramDisksizeBytes?.let(::formatBytes) ?: "n/a"}") {
+                StatusRow(
+                    "VM tunables",
+                    "swap ${current.vmSwappiness ?: "n/a"} · cluster ${current.vmPageCluster ?: "n/a"} · vfs ${current.vmVfsCachePressure ?: "n/a"}",
+                    "page-cluster=0 avoids multi-page swap stalls during gaming"
+                )
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    OutlinedButton(
+                        onClick = { runAction { KernelFeatureManager.setVmProfile(gaming = true) } },
+                        enabled = !loading,
+                        modifier = Modifier.weight(1f)
+                    ) { Text("Gaming VM (10/0/20)", style = MaterialTheme.typography.labelSmall) }
+                    OutlinedButton(
+                        onClick = { runAction { KernelFeatureManager.setVmProfile(gaming = false) } },
+                        enabled = !loading,
+                        modifier = Modifier.weight(1f)
+                    ) { Text("Balanced (60/0/100)", style = MaterialTheme.typography.labelSmall) }
+                }
+            }
+
+            // === USB NCM GADGET & USERSPACE DIAGNOSTICS ===
+            FeaturePanel("USB NCM Gadget & Live Diagnostics", "Safe USB function check + boot/drop report") {
+                KernelFeatureRow(
+                    "USB NCM gadget",
+                    if (current.usbNcmFunctionPresent) "Created" else if (current.usbFNcmCompiled) "Compiled" else "Not built",
+                    "Active USB: ${current.usbCurrentConfig} · configfs_ncm ${yesNo(current.usbConfigfsNcmCompiled)} · usb_f_ncm ${yesNo(current.usbFNcmCompiled)}"
+                )
+                KernelFeatureRow(
+                    "Userspace tools",
+                    "Checked",
+                    "tc ${present(current.tcAvailable)} · ethtool ${present(current.ethtoolAvailable)} · wg ${present(current.wireguardToolAvailable)} · ipset ${present(current.ipsetToolAvailable)} · ss7 ${present(current.ss7ToolAvailable)} · bridge ${present(current.bridgeToolAvailable)} · nft ${present(current.nftToolAvailable)} · dropwatch ${present(current.dropwatchToolAvailable)} · bpftool ${present(current.bpftoolAvailable)}"
+                )
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    OutlinedButton(
+                        onClick = { runAction { KernelFeatureManager.prepareUsbNcmFunction() } },
+                        enabled = !loading && current.usbFNcmCompiled && !current.usbNcmFunctionPresent,
+                        modifier = Modifier.weight(1f)
+                    ) { Text(if (current.usbNcmFunctionPresent) "ncm.gs0 Ready" else "Prepare ncm.gs0", style = MaterialTheme.typography.labelSmall) }
+                    OutlinedButton(
+                        onClick = {
+                            scope.launch {
+                                loading = true
+                                diagReport = KernelFeatureManager.runDiagnosticsReport()
+                                loading = false
+                            }
+                        },
+                        enabled = !loading,
+                        modifier = Modifier.weight(1f)
+                    ) { Text("Run Diagnostics", style = MaterialTheme.typography.labelSmall) }
+                }
+                if (diagReport.isNotBlank()) {
+                    FeedbackCard(message = diagReport)
                 }
             }
 
@@ -293,32 +399,17 @@ fun KernelFeaturesScreen() {
                 KernelFeatureRow("BBRv2 & FQ-PIE & act_ctinfo", compiled(current, current.bbr2Compiled && current.qdiscFqPieCompiled && current.actCtinfoCompiled), "BBR2 ${yesNo(current.bbr2Compiled)} · FQ-PIE ${yesNo(current.qdiscFqPieCompiled)} · act_ctinfo ${yesNo(current.actCtinfoCompiled)}")
                 KernelFeatureRow("TC actions & classifiers", compiled(current, current.actConnmarkCompiled || current.actSkbmodCompiled || current.actVlanCompiled), "connmark ${yesNo(current.actConnmarkCompiled)} · skbmod ${yesNo(current.actSkbmodCompiled)} · vlan ${yesNo(current.actVlanCompiled)} · flow ${yesNo(current.clsFlowCompiled)} · route4 ${yesNo(current.clsRoute4Compiled)}")
                 KernelFeatureRow("Advanced qdiscs & ematch", compiled(current, "hfsc" in current.qdiscs || "drr" in current.qdiscs || current.ematchMetaCompiled), "HFSC ${yesNo("hfsc" in current.qdiscs)} · DRR ${yesNo("drr" in current.qdiscs)} · QFQ ${yesNo("qfq" in current.qdiscs)} · plug ${yesNo(current.qdiscPlugCompiled)} · em_meta ${yesNo(current.ematchMetaCompiled)} · em_ipset ${yesNo(current.ematchIpsetCompiled)}")
-                KernelFeatureRow("Netfilter matches & cgroup prio", compiled(current, current.xtConnbytesCompiled || current.xtRecentCompiled || current.xtCgroupCompiled || current.cgroupNetPrioCompiled), "connbytes ${yesNo(current.xtConnbytesCompiled)} · recent ${yesNo(current.xtRecentCompiled)} · cgroup ${yesNo(current.xtCgroupCompiled)} · net_prio ${yesNo(current.cgroupNetPrioCompiled)}")
+                KernelFeatureRow("Netfilter matches", compiled(current, current.xtConnbytesCompiled || current.xtRecentCompiled || current.xtCgroupCompiled), "connbytes ${yesNo(current.xtConnbytesCompiled)} · recent ${yesNo(current.xtRecentCompiled)} · cgroup ${yesNo(current.xtCgroupCompiled)}")
                 KernelFeatureRow("nftables engine", compiled(current, current.nfTablesCompiled), "nf_tables ${yesNo(current.nfTablesCompiled)} · nft_ct ${yesNo(current.nftCtCompiled)} · nft_compat ${yesNo(current.nftCompatCompiled)}")
-                KernelFeatureRow("VRF & IPv6 policy routing", compiled(current, current.netVrfCompiled || current.netL3MasterCompiled || current.ipv6SubtreesCompiled), "L3 master ${yesNo(current.netL3MasterCompiled)} · VRF ${yesNo(current.netVrfCompiled)} · IPv6 subtrees ${yesNo(current.ipv6SubtreesCompiled)}")
-                KernelFeatureRow("Telemetry & userspace tools", compiled(current, current.dropMonitorCompiled || current.rawDiagCompiled || current.conntrackTimestampCompiled), "Drop monitor ${yesNo(current.dropMonitorCompiled)} · raw diag ${yesNo(current.rawDiagCompiled)} · CT ts ${yesNo(current.conntrackTimestampCompiled)} · ethtool ${present(current.ethtoolAvailable)} · tc ${present(current.tcAvailable)}")
-                KernelFeatureRow("WireGuard & IPVS & Tunnels", compiled(current, current.wireguardCompiled || current.ipvsCompiled), "WG ${yesNo(current.wireguardCompiled)} (wg ${present(current.wireguardToolAvailable)}) · IPVS ${yesNo(current.ipvsCompiled)} · Bonding ${yesNo(current.bondingCompiled)} · FOU ${yesNo(current.fouCompiled)} · L2TPv3 ${yesNo(current.l2tpV3Compiled)} · SRv6 ${yesNo(current.srv6Compiled)} · kTLS ${yesNo(current.tlsCompiled)}")
-                KernelFeatureRow("USB NCM gadget (Point 3)", compiled(current, current.usbConfigfsNcmCompiled && current.usbFNcmCompiled), "configfs_ncm ${yesNo(current.usbConfigfsNcmCompiled)} · usb_f_ncm ${yesNo(current.usbFNcmCompiled)} · init function ${if (current.usbNcmFunctionPresent) "created" else "not created in Samsung init.usb.rc"} · active USB: ${current.usbCurrentConfig}")
+                KernelFeatureRow("IPv6 subtrees & ABI guards", compiled(current, current.ipv6SubtreesCompiled), "ipv6_subtrees ${yesNo(current.ipv6SubtreesCompiled)} · VRF/net_prio safely OFF (protects wlan_drv_gen4m.ko)")
+                KernelFeatureRow("Telemetry & WireGuard & Tunnels", compiled(current, current.dropMonitorCompiled || current.rawDiagCompiled || current.wireguardCompiled), "drop_mon ${yesNo(current.dropMonitorCompiled)} · raw_diag ${yesNo(current.rawDiagCompiled)} · CT ts ${yesNo(current.conntrackTimestampCompiled)} · WG ${yesNo(current.wireguardCompiled)} · IPVS ${yesNo(current.ipvsCompiled)}")
                 KernelFeatureRow("IPv4 TTL / IPv6 HL targets", if (current.configAvailable) if (current.ipv4TtlTargetCompiled && current.ipv6HopLimitTargetCompiled) "Built" else "Partial" else "Unknown", "Live defaults: IPv4 ${current.ipv4DefaultTtl ?: "n/a"}, IPv6 ${current.ipv6HopLimit ?: "n/a"}")
                 KernelFeatureRow("Bridge netfilter", liveValue(current.bridgeFilterIptables), "iptables ${current.bridgeFilterIptables ?: "n/a"} · ip6tables ${current.bridgeFilterIpv6tables ?: "n/a"} · arptables ${current.bridgeFilterArptables ?: "n/a"}")
             }
 
-            FeaturePanel("USB and peripherals", "Compiled drivers do not imply an accessory is attached") {
-                KernelFeatureRow("USB Ethernet", compiled(current, current.usbRtl8152Compiled || current.usbAx88179Compiled || current.usbCdcNcmCompiled || current.usbRndisHostCompiled), "RTL8152 ${yesNo(current.usbRtl8152Compiled)} · AX88179 ${yesNo(current.usbAx88179Compiled)} · CDC-NCM ${yesNo(current.usbCdcNcmCompiled)} · RNDIS host ${yesNo(current.usbRndisHostCompiled)}")
-                val bootMediaBuilt = current.usbMassStorageCompiled && current.usbConfigfsMassStorageCompiled
-                val bootMediaState = when {
-                    !current.configAvailable -> "Unknown"
-                    bootMediaBuilt && current.usbBicrVendorAvailable -> "Built"
-                    else -> "Incomplete"
-                }
-                KernelFeatureRow("USB boot CD-ROM (BICR)", bootMediaState, "Mass storage ${yesNo(current.usbMassStorageCompiled)} · configfs ${yesNo(current.usbConfigfsMassStorageCompiled)} · BICR init ${yesNo(current.usbBicrVendorAvailable)} · free loop ${current.usbFreeLoopDevice.ifBlank { "none" }}")
-                KernelFeatureRow("CAN / vCAN · HID · UVC · DVB · Serial", compiled(current, current.canCompiled || current.hidDriversCompiled || current.uvcCompiled || current.dvbCompiled || current.usbSerialCompiled), "CAN ${yesNo(current.canCompiled)} · controllers ${current.controllersDetected} · video ${current.videoNodeCount} · DVB ${current.dvbAdapterCount} · serial ${current.usbSerialDeviceCount}")
-            }
-
-            FeaturePanel("Storage, containers, and crypto", "Kernel capabilities summary") {
-                KernelFeatureRow("CIFS / NFS / Namespaces", compiled(current, current.cifsCompiled || current.nfsCompiled || current.userNamespacesCompiled || current.ipcNamespacesCompiled), "CIFS ${yesNo(current.cifsCompiled)} · NFS ${yesNo(current.nfsCompiled)} · user_ns ${yesNo(current.userNamespacesCompiled)} · ipc_ns ${yesNo(current.ipcNamespacesCompiled)} · SYSVIPC ${yesNo(current.sysvipcCompiled)} · MQUEUE ${yesNo(current.posixMqueueCompiled)}")
-                KernelFeatureRow("Cgroups & BFQ & Crypto & ZRAM", compiled(current, current.bfqCompiled || current.armCryptoCompiled), "PIDs ${yesNo(current.cgroupPidsCompiled)} · CFS_BW ${yesNo(current.cgroupBandwidthCompiled)} · dev ${yesNo(current.cgroupDeviceCompiled)} · freezer ${yesNo(current.cgroupFreezerCompiled)} · BFQ ${yesNo(current.bfqCompiled)} · AES-CE ${yesNo(current.armCryptoCompiled)} · ZRAM ${current.zramDisksizeBytes?.let(::formatBytes) ?: "n/a"}")
-                KernelFeatureRow("KernelSU", compiled(current, current.kernelSuCompiled), "ksud ${present(current.kernelSuUserspaceAvailable)}")
+            FeaturePanel("USB, storage & crypto", "Hardware and container summary") {
+                KernelFeatureRow("USB Ethernet & boot media", compiled(current, current.usbRtl8152Compiled || current.usbAx88179Compiled || current.usbCdcNcmCompiled || current.usbRndisHostCompiled), "RTL8152 ${yesNo(current.usbRtl8152Compiled)} · AX88179 ${yesNo(current.usbAx88179Compiled)} · CDC-NCM ${yesNo(current.usbCdcNcmCompiled)} · RNDIS host ${yesNo(current.usbRndisHostCompiled)} · BICR ${yesNo(current.usbBicrVendorAvailable)}")
+                KernelFeatureRow("CIFS / NFS / Namespaces / BFQ / KSU", compiled(current, current.cifsCompiled || current.bfqCompiled || current.kernelSuCompiled), "CIFS ${yesNo(current.cifsCompiled)} · NFS ${yesNo(current.nfsCompiled)} · user_ns ${yesNo(current.userNamespacesCompiled)} · ipc_ns ${yesNo(current.ipcNamespacesCompiled)} · BFQ ${yesNo(current.bfqCompiled)} · AES-CE ${yesNo(current.armCryptoCompiled)} · KSU ${yesNo(current.kernelSuCompiled)}")
             }
 
             val fsyncValue = current.dynamicFsyncValue
@@ -421,7 +512,7 @@ private fun KernelFeatureRow(title: String, support: String, detail: String) {
     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
             Text(title, modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold, color = TextPrimary)
-            Text(support, style = MaterialTheme.typography.labelSmall, color = if (support == "Built" || support == "Active" || support == "Present") Success else Warning)
+            Text(support, style = MaterialTheme.typography.labelSmall, color = if (support == "Built" || support == "Active" || support == "Present" || support == "Created" || support == "Checked") Success else Warning)
         }
         Text(detail, style = MaterialTheme.typography.labelSmall, color = TextSecondary)
     }
