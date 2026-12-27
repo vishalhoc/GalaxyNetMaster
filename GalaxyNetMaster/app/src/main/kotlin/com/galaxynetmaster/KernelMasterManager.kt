@@ -72,12 +72,11 @@ object KernelMasterManager {
             somax=${'$'}(cat /proc/sys/net/core/somaxconn 2>/dev/null || echo 128)
             budget=${'$'}(cat /proc/sys/net/core/netdev_budget 2>/dev/null || echo 600)
             ethMtu=${'$'}(cat /sys/class/net/eth0/mtu 2>/dev/null || echo 1500)
-            grip_noti=${'$'}(cat /sys/class/sensors/grip_sensor/noti_enable 2>/dev/null || echo 1)
-            sar_dis_prop=${'$'}(getprop persist.vendor.radio.sar.disabled)
-            sar_file=${'$'}([ -f /data/adb/sar_disabled -o -f /data/adb/sar_boost_active ] && echo 1 || echo 0)
+            grip_noti=${'$'}(cat /sys/class/sensors/grip_sensor/noti_enable 2>/dev/null || cat /sys/devices/virtual/sensors/grip_sensor/noti_enable 2>/dev/null || echo 1)
+            sar_dis_prop=${'$'}(getprop persist.vendor.radio.sar.disabled 2>/dev/null || echo 0)
             s5g=${'$'}(getprop persist.vendor.radio.smart_5g_enabled 2>/dev/null || echo 1)
             backoff=${'$'}(getprop ril.backoffstate 2>/dev/null || echo 4)
-            if [ "${'$'}sar_file" = "1" ] || [ "${'$'}sar_dis_prop" = "1" ] || [ "${'$'}grip_noti" = "0" ] || [ "${'$'}backoff" = "0" ]; then
+            if [ "${'$'}grip_noti" = "0" ] && { [ "${'$'}backoff" = "0" ] || [ "${'$'}sar_dis_prop" = "1" ]; }; then
                 sarVal=0
             else
                 sarVal=1
