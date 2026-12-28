@@ -1,18 +1,22 @@
 #!/system/bin/sh
-# GalaxyNetMaster USB CDC-MBIM 1.0 Controller
+# GalaxyNetMaster USB CDC-MBIM 1.0 Controller (Low-Jitter Optimized)
 # Binds mbim.gs0 + ffs.adb via configfs, launches gnm_mbimd on /dev/mbim_ctrl,
-# configures mbim0 raw-IP NAT/policy routing to cellular upstream, and supports
-# clean rollback to CDC-NCM / RNDIS.
+# configures mbim0 raw-IP NAT/policy routing + NCM-parity fq_codel (3ms/30ms ecn),
+# RPS=0, XPS=0, txqueuelen=2000, TCPMSS clamping, TTL-65, and clean rollback.
 
 STATE_DIR="/data/adb/galaxy_suite_companion"
 MBIM_FLAG="$STATE_DIR/usb_mbim_mode"
 MBIM_PID="$STATE_DIR/gnm_mbimd.pid"
+MBIM_UP_FILE="$STATE_DIR/mbim_upstream"
 NCM_FLAG="$STATE_DIR/usb_ncm_mode"
 NCM_CTL="/data/adb/modules/galaxy_suite_companion/system/bin/gnm_usb_ncm_ctl.sh"
 MBIMD_BIN="/data/adb/modules/galaxy_suite_companion/system/bin/gnm_mbimd"
+TC_BIN="/data/adb/modules/galaxy_suite_companion/system/bin/tc"
+[ -x "$TC_BIN" ] || TC_BIN="$(command -v tc 2>/dev/null)"
 TETHER_HELPER_SRC="/data/adb/modules/galaxy_suite_companion/system/bin/tethering_iface_ctl.jar"
 TETHERING_CP="/apex/com.android.tethering/javalib/framework-tethering.jar:/apex/com.android.tethering/javalib/framework-connectivity.jar"
 LOG_FILE="/data/local/tmp/galaxy_suite_mbim.log"
+LOCK_FILE="$STATE_DIR/mbim_busy.lock"
 TAG="GNM_MBIM"
 
 GADGET="/config/usb_gadget/g1"
@@ -32,6 +36,19 @@ mkdir -p "$STATE_DIR"
 
 log_mbim() {
     printf '[%s] %s\n' "$(date '+%F %T' 2>/dev/null)" "$*" >> "$LOG_FILE"
+}
+
+lock_acquire() {
+    if [ -f "$LOCK_FILE" ]; then
+        lpid=$(cat "$LOCK_FILE" 2>/dev/null | tr -dc '0-9')
+        [ -n "$lpid" ] && kill -0 "$lpid" 2>/dev/null && return 1
+    fi
+    echo "$$" > "$LOCK_FILE" 2>/dev/null || true
+    return 0
+}
+
+lock_release() {
+    rm -f "$LOCK_FILE" 2>/dev/null || true
 }
 
 get_active_f1() {
@@ -92,6 +109,7 @@ cleanup_mbim_net() {
     ip rule del priority 10980 2>/dev/null || true
     ip rule del priority 10981 2>/dev/null || true
     ip rule del priority 20980 2>/dev/null || true
+    rm -f "$MBIM_UP_FILE"
 }
 
 untether_usb() {
@@ -107,6 +125,22 @@ untether_usb() {
     done
 }
 
+tune_mbim_link() {
+    [ -d /sys/class/net/mbim0 ] || return 1
+    ip link set dev mbim0 txqueuelen 2000 2>/dev/null || true
+    # Disable RPS/XPS spraying on single-queue USB link for flat 0.0 ms jitter
+    for q in /sys/class/net/mbim0/queues/rx-*/rps_cpus /sys/class/net/mbim0/queues/tx-*/xps_cpus; do
+        [ -w "$q" ] && echo 0 > "$q" 2>/dev/null || true
+    done
+    if [ -x "$TC_BIN" ]; then
+        cur_q=$("$TC_BIN" qdisc show dev mbim0 2>/dev/null)
+        case "$cur_q" in
+            *"qdisc fq_codel "*"target 3ms"*) ;;
+            *) "$TC_BIN" qdisc replace dev mbim0 root fq_codel limit 1024 target 3ms interval 30ms quantum 1500 ecn 2>/dev/null || true ;;
+        esac
+    fi
+}
+
 setup_mbim_net() {
     up_if=$(get_upstream_iface)
     dns_lines=$(get_isp_dns "$up_if")
@@ -118,7 +152,11 @@ setup_mbim_net() {
     [ -z "$op" ] && op="5G NR"
 
     ip addr flush dev mbim0 2>/dev/null || true
-    ip link set dev mbim0 mtu 1500 txqueuelen 2000 up 2>/dev/null || return 1
+    # Apply fq_codel while mbim0 is DOWN (zero live dev_deactivate/fq_codel_reset race!)
+    ip link set dev mbim0 down 2>/dev/null || true
+    ip link set dev mbim0 mtu 1500 txqueuelen 2000 2>/dev/null || true
+    tune_mbim_link
+    ip link set dev mbim0 up 2>/dev/null || return 1
     ip addr add "$MBIM_GW/24" dev mbim0 2>/dev/null || true
     sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true
     echo 0 > /proc/sys/net/ipv4/conf/mbim0/rp_filter 2>/dev/null || true
@@ -132,19 +170,32 @@ setup_mbim_net() {
         iptables -w 2 -I FORWARD 1 -i mbim0 -o "$up_if" -m comment --comment "$TAG" -j ACCEPT 2>/dev/null || true
         iptables -w 2 -I FORWARD 1 -i "$up_if" -o mbim0 -m state --state ESTABLISHED,RELATED -m comment --comment "$TAG" -j ACCEPT 2>/dev/null || true
     fi
+    if [ -d /sys/class/net/swlan0 ]; then
+        iptables -w 2 -I FORWARD 1 -i mbim0 -o swlan0 -m comment --comment "$TAG" -j ACCEPT 2>/dev/null || true
+        iptables -w 2 -I FORWARD 1 -i swlan0 -o mbim0 -m comment --comment "$TAG" -j ACCEPT 2>/dev/null || true
+    fi
     iptables -w 2 -I INPUT 1 -i mbim0 -m comment --comment "$TAG" -j ACCEPT 2>/dev/null || true
+    # TTL normalization + TCPMSS clamping to prevent PMTUD fragmentation/stalls
     iptables -w 2 -t mangle -I PREROUTING 1 -i mbim0 ! -d 224.0.0.0/4 -m comment --comment "$TAG" -j TTL --ttl-set 65 2>/dev/null || true
+    iptables -w 2 -t mangle -I FORWARD 1 -i mbim0 -p tcp --tcp-flags SYN,RST SYN -m comment --comment "$TAG" -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true
+    iptables -w 2 -t mangle -I FORWARD 1 -o mbim0 -p tcp --tcp-flags SYN,RST SYN -m comment --comment "$TAG" -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true
 
-    # Launch static MBIM responder daemon on /dev/mbim_ctrl
+    # Already applied fq_codel while mbim0 was DOWN above; do not call tc replace live!
+
     stop_mbimd
     "$MBIMD_BIN" "$MBIM_CLIENT" "$MBIM_GW" "$dns1" "$dns2" "$op" >> "$LOG_FILE" 2>&1 </dev/null &
     echo "$!" > "$MBIM_PID"
-    sleep 0.5
-    log_mbim "MBIM net+daemon ready: mbim0=$MBIM_GW/24 client=$MBIM_CLIENT up=$up_if dns=$dns1,$dns2 op='$op'"
+    printf '%s\n' "$up_if" > "$MBIM_UP_FILE"
+    sleep 0.4
+    log_mbim "MBIM optimized net+daemon ready: mbim0=$MBIM_GW/24 client=$MBIM_CLIENT up=$up_if dns=$dns1,$dns2 op='$op' qdisc=fq_codel(3ms/30ms)"
     return 0
 }
 
 cmd_enable() {
+    keep_on_fail="${1:-0}"
+    lock_acquire || { echo "ERROR|USB MBIM switch already in progress."; exit 1; }
+    trap 'lock_release' EXIT INT TERM
+
     if ! zcat /proc/config.gz 2>/dev/null | grep -qx 'CONFIG_USB_F_MBIM=y'; then
         echo "ERROR|Kernel missing CONFIG_USB_F_MBIM=y."
         exit 2
@@ -153,13 +204,21 @@ cmd_enable() {
         echo "ERROR|gnm_mbimd missing at $MBIMD_BIN."
         exit 3
     fi
+    if [ -e /data/adb/galaxy_net_master_usb_dac.state ] || [ -e /data/local/tmp/galaxy_net_master_usb_boot_media.state ]; then
+        echo "ERROR|USB DAC or boot-media session owns the USB gadget."
+        exit 4
+    fi
 
-    log_mbim "Enabling USB CDC-MBIM 1.0 + ADB"
+    log_mbim "Enabling USB CDC-MBIM 1.0 + ADB (low-jitter optimized)"
+    # Switch default cleanly to MBIM (clear NCM default so reconcile never conflicts)
+    rm -f "$NCM_FLAG"
     printf '1\n' > "$MBIM_FLAG"
     untether_usb
     stop_mbimd
-    mkdir -p "$MBIM_FUNC" 2>/dev/null || { echo "ERROR|Failed to create $MBIM_FUNC."; exit 4; }
+    mkdir -p "$MBIM_FUNC" 2>/dev/null || { echo "ERROR|Failed to create $MBIM_FUNC."; exit 5; }
 
+    # Bring mbim0 DOWN cleanly BEFORE unbinding UDC (prevents fq_codel/txq race on rebind!)
+    [ -d /sys/class/net/mbim0 ] && ip link set dev mbim0 down 2>/dev/null || true
     echo "none" > "$GADGET/UDC" 2>/dev/null || echo "" > "$GADGET/UDC" 2>/dev/null || true
     w=0
     while [ "$w" -lt 10 ]; do
@@ -183,41 +242,75 @@ cmd_enable() {
 
     ln -s "$MBIM_FUNC" "$CFG/f1" 2>/dev/null || {
         log_mbim "ERROR: failed linking mbim.gs0"
-        rm -f "$MBIM_FLAG"
-        exit 5
+        [ "$keep_on_fail" = "1" ] || rm -f "$MBIM_FLAG"
+        exit 6
     }
-    [ -d "$ADB_FUNC" ] && ln -s "$ADB_FUNC" "$CFG/f2" 2>/dev/null || true
+    if [ -d "$ADB_FUNC" ] && ! has_adb_link; then
+        rm -f "$CFG/f2" 2>/dev/null || true
+        if ! ln -s "$ADB_FUNC" "$CFG/f2" 2>/dev/null; then
+            sleep 0.3
+            rm -f "$CFG/f2" 2>/dev/null || true
+            ln -s "$ADB_FUNC" "$CFG/f2" 2>/dev/null || log_mbim "WARN: failed linking ffs.adb"
+        fi
+    fi
     echo "$UDC_NAME" > "$GADGET/UDC" 2>/dev/null || {
         log_mbim "ERROR: failed binding UDC"
-        rm -f "$MBIM_FLAG"
-        exit 6
+        [ "$keep_on_fail" = "1" ] || rm -f "$MBIM_FLAG"
+        exit 7
     }
 
     i=0
-    while [ "$i" -lt 12 ]; do
+    while [ "$i" -lt 14 ]; do
         [ -d /sys/class/net/mbim0 ] && [ -c /dev/mbim_ctrl ] && break
         sleep 0.3
         i=$((i + 1))
     done
     if [ ! -d /sys/class/net/mbim0 ] || [ ! -c /dev/mbim_ctrl ]; then
         log_mbim "ERROR: mbim0 or /dev/mbim_ctrl missing after bind"
-        cmd_disable >/dev/null 2>&1 || true
-        exit 7
+        [ "$keep_on_fail" = "1" ] || cmd_disable >/dev/null 2>&1 || true
+        exit 8
     fi
 
     setup_mbim_net || {
         log_mbim "ERROR: setup_mbim_net failed"
-        cmd_disable >/dev/null 2>&1 || true
-        exit 8
+        [ "$keep_on_fail" = "1" ] || cmd_disable >/dev/null 2>&1 || true
+        exit 9
     }
-    echo "OK|CDC-MBIM active on mbim0 ($MBIM_GW/24 -> $MBIM_CLIENT) + /dev/mbim_ctrl"
+    echo "OK|CDC-MBIM active on mbim0 ($MBIM_GW/24 → $MBIM_CLIENT) · fq_codel 3ms/30ms ecn · RPS=0 · TCPMSS · ADB=$(has_adb_link && echo 1 || echo 0)"
+}
+
+cmd_reconcile() {
+    [ "$(cat "$MBIM_FLAG" 2>/dev/null)" = "1" ] || return 0
+    [ "$(getprop sys.boot_completed 2>/dev/null)" = "1" ] || return 0
+    if [ -e /data/local/tmp/galaxy_net_master_usb_boot_media.state ] || [ -e /data/adb/galaxy_net_master_usb_dac.state ]; then
+        return 0
+    fi
+    if [ -f "$LOCK_FILE" ]; then
+        lpid=$(cat "$LOCK_FILE" 2>/dev/null | tr -dc '0-9')
+        [ -n "$lpid" ] && kill -0 "$lpid" 2>/dev/null && return 0
+    fi
+    if [ "$(get_active_f1)" != "mbim.gs0" ]; then
+        cmd_enable 1 >/dev/null 2>&1 || true
+        return 0
+    fi
+    cur_ip=$(ip -4 addr show dev mbim0 2>/dev/null | awk '/inet /{print $2}' | head -n 1)
+    cur_up=$(cat "$MBIM_UP_FILE" 2>/dev/null)
+    new_up=$(get_upstream_iface)
+    d_pid=$(cat "$MBIM_PID" 2>/dev/null | tr -dc '0-9')
+    d_alive=0; [ -n "$d_pid" ] && kill -0 "$d_pid" 2>/dev/null && d_alive=1
+    if [ "$cur_ip" != "$MBIM_GW/24" ] || [ "$cur_up" != "$new_up" ] || [ "$d_alive" -eq 0 ]; then
+        log_mbim "Reconciling MBIM (ip=$cur_ip up=$cur_up->$new_up daemon=$d_alive)"
+        setup_mbim_net >/dev/null 2>&1 || true
+    fi
 }
 
 cmd_disable() {
     log_mbim "Disabling USB CDC-MBIM"
     stop_mbimd
     cleanup_mbim_net
+    [ -d /sys/class/net/mbim0 ] && ip link set dev mbim0 down 2>/dev/null || true
     rm -f "$MBIM_FLAG"
+    sync
     if [ "$(cat "$NCM_FLAG" 2>/dev/null)" = "1" ] && [ -x "$NCM_CTL" ]; then
         sh "$NCM_CTL" enable >/dev/null 2>&1 || true
         echo "OK|MBIM stopped; restored CDC-NCM."
@@ -245,11 +338,13 @@ cmd_status() {
     emit daemon_on "$d_on"
     emit upstream "$(get_upstream_iface)"
     emit adb_on "$(has_adb_link && echo 1 || echo 0)"
+    emit persist "$( [ "$(cat "$MBIM_FLAG" 2>/dev/null)" = "1" ] && echo 1 || echo 0 )"
 }
 
 case "${1:-status}" in
-    enable) cmd_enable ;;
+    enable) shift; cmd_enable "$@" ;;
     disable) cmd_disable ;;
+    reconcile) cmd_reconcile ;;
     status) cmd_status ;;
-    *) echo "Usage: $0 {status|enable|disable}"; exit 1 ;;
+    *) echo "Usage: $0 {status|enable|disable|reconcile}"; exit 1 ;;
 esac

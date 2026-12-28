@@ -19,6 +19,8 @@ data class UsbNcmStatus(
     val upstream: String = "",
     val dns: String = "",
     val persistEnabled: Boolean = false,
+    val mbimCompiled: Boolean = false,
+    val mbimPersistEnabled: Boolean = false,
     val qmult: Int = 4,
     val vidPid: String = ""
 )
@@ -29,6 +31,7 @@ object UsbTetherManager {
     private const val AUTO_TETHER_FLAG = "/data/adb/galaxy_suite_companion/auto_usb_tether"
     private const val HELPER_SOURCE = "/data/adb/modules/galaxy_suite_companion/system/bin/tethering_iface_ctl.jar"
     private const val NCM_CTL = "/data/adb/modules/galaxy_suite_companion/system/bin/gnm_usb_ncm_ctl.sh"
+    private const val MBIM_CTL = "/data/adb/modules/galaxy_suite_companion/system/bin/gnm_usb_mbim_ctl.sh"
     const val USB_STATE_ACTION = "android.hardware.usb.action.USB_STATE"
     private val startInProgress = AtomicBoolean(false)
 
@@ -52,24 +55,29 @@ object UsbTetherManager {
             upstream = m["upstream"].orEmpty(),
             dns = m["dns"].orEmpty(),
             persistEnabled = m["persist"] == "1",
+            mbimCompiled = m["mbim_compiled"] == "1",
+            mbimPersistEnabled = m["mbim_persist"] == "1",
             qmult = m["qmult"]?.toIntOrNull() ?: 4,
             vidPid = m["vid_pid"].orEmpty()
         )
     }
 
-    suspend fun setNcmMode(enable: Boolean): String = withContext(Dispatchers.IO) {
-        val action = if (enable) "enable" else "disable"
-        val res = RootShell.run(
-            "[ -x '$NCM_CTL' ] || { echo 'ERROR|gnm_usb_ncm_ctl.sh missing. Update Galaxy Suite Companion.'; exit 2; }; sh '$NCM_CTL' $action",
-            timeoutSecs = 35
-        )
+    suspend fun setUsbProtocol(protocol: String): String = withContext(Dispatchers.IO) {
+        val cmd = when (protocol.uppercase()) {
+            "MBIM" -> "[ -x '$MBIM_CTL' ] || { echo 'ERROR|gnm_usb_mbim_ctl.sh missing.'; exit 2; }; sh '$MBIM_CTL' enable"
+            "NCM" -> "[ -x '$NCM_CTL' ] || { echo 'ERROR|gnm_usb_ncm_ctl.sh missing.'; exit 2; }; sh '$NCM_CTL' enable"
+            else -> "[ -x '$NCM_CTL' ] || { echo 'ERROR|gnm_usb_ncm_ctl.sh missing.'; exit 2; }; sh '$NCM_CTL' disable"
+        }
+        val res = RootShell.run(cmd, timeoutSecs = 35)
         val out = res.output.ifBlank { res.stderr }
         when {
             out.contains("OK|") -> out.substringAfter("OK|").substringBefore('\n').trim()
             out.contains("ERROR|") -> out.substringAfter("ERROR|").substringBefore('\n').trim()
-            else -> out.ifBlank { "USB NCM switch returned exit ${res.exitCode}." }
+            else -> out.ifBlank { "USB protocol switch ($protocol) returned exit ${res.exitCode}." }
         }
     }
+
+    suspend fun setNcmMode(enable: Boolean): String = setUsbProtocol(if (enable) "NCM" else "RNDIS")
 
     suspend fun setNcmQmult(qmult: Int, reapply: Boolean = true): String = withContext(Dispatchers.IO) {
         val safe = qmult.coerceIn(1, 32)

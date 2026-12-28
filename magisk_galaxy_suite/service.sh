@@ -1154,7 +1154,7 @@ fix_usbeth() {
         echo "Renamed $dev -> $target" >> "$LOG"
     done
 }
-[ -e /data/local/tmp/galaxy_net_master_usb_boot_media.state ] || [ "$(cat "$ETH_STATE/usb_ncm_mode" 2>/dev/null)" = "1" ] || fix_usbeth
+[ -e /data/local/tmp/galaxy_net_master_usb_boot_media.state ] || [ "$(cat "$ETH_STATE/usb_ncm_mode" 2>/dev/null)" = "1" ] || [ "$(cat "$ETH_STATE/usb_mbim_mode" 2>/dev/null)" = "1" ] || fix_usbeth
 
 setup_eth0_tether() {
     if [ -f "$ETH_STATE/bridge_owner" ] || [ -f "$ETH_STATE/bridge_active" ]; then
@@ -1540,7 +1540,7 @@ reconcile_cdrx_keepawake() {
     echo $! > "$pid_file"
 }
 
-[ -e /data/local/tmp/galaxy_net_master_usb_boot_media.state ] || [ "$(cat "$ETH_STATE/usb_ncm_mode" 2>/dev/null)" = "1" ] || setup_eth0_tether
+[ -e /data/local/tmp/galaxy_net_master_usb_boot_media.state ] || [ "$(cat "$ETH_STATE/usb_ncm_mode" 2>/dev/null)" = "1" ] || [ "$(cat "$ETH_STATE/usb_mbim_mode" 2>/dev/null)" = "1" ] || setup_eth0_tether
 
 if [ -x "$MODDIR/startup_scripts.sh" ]; then
     sh "$MODDIR/startup_scripts.sh" apply >> "$LOG" 2>&1
@@ -1620,12 +1620,16 @@ fi
         if [ -x "$BRIDGE_CTL" ]; then
             sh "$BRIDGE_CTL" reconcile >> "$LOG" 2>&1
         fi
+        MBIM_CTL="$MODDIR/system/bin/gnm_usb_mbim_ctl.sh"
+        if [ -x "$MBIM_CTL" ] && [ "$(cat "$ETH_STATE/usb_mbim_mode" 2>/dev/null)" = "1" ]; then
+            sh "$MBIM_CTL" reconcile >> "$LOG" 2>&1
+        fi
         NCM_CTL="$MODDIR/system/bin/gnm_usb_ncm_ctl.sh"
         if [ -x "$NCM_CTL" ] && [ "$(cat "$ETH_STATE/usb_ncm_mode" 2>/dev/null)" = "1" ]; then
             sh "$NCM_CTL" reconcile >> "$LOG" 2>&1
         fi
-        [ -e /data/local/tmp/galaxy_net_master_usb_boot_media.state ] || [ "$(cat "$ETH_STATE/usb_ncm_mode" 2>/dev/null)" = "1" ] || fix_usbeth
-        [ -e /data/local/tmp/galaxy_net_master_usb_boot_media.state ] || [ "$(cat "$ETH_STATE/usb_ncm_mode" 2>/dev/null)" = "1" ] || setup_eth0_tether
+        [ -e /data/local/tmp/galaxy_net_master_usb_boot_media.state ] || [ "$(cat "$ETH_STATE/usb_ncm_mode" 2>/dev/null)" = "1" ] || [ "$(cat "$ETH_STATE/usb_mbim_mode" 2>/dev/null)" = "1" ] || fix_usbeth
+        [ -e /data/local/tmp/galaxy_net_master_usb_boot_media.state ] || [ "$(cat "$ETH_STATE/usb_ncm_mode" 2>/dev/null)" = "1" ] || [ "$(cat "$ETH_STATE/usb_mbim_mode" 2>/dev/null)" = "1" ] || setup_eth0_tether
         apply_saved_network_overrides
 reconcile_cdrx_keepawake
         setup_adb_network

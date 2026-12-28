@@ -274,16 +274,20 @@ fun WiredTetherScreen() {
             }
         }
 
-        // 1b. USB Protocol Switcher: RNDIS ↔ CDC-NCM (Internet + DHCP + ISP DNS + ADB)
+        // 1b. USB Protocol Switcher: RNDIS ↔ CDC-NCM ↔ CDC-MBIM
         SectionCard(
-            title = "USB Protocol: RNDIS ↔ CDC-NCM",
+            title = "USB Protocol: RNDIS ↔ NCM ↔ MBIM",
             icon = Icons.Filled.SwapHoriz,
-            subtitle = "Replace legacy RNDIS with modern USB CDC-NCM (Windows 11 usbncm.inf) keeping ADB, DHCP & Internet",
+            subtitle = "Switch between legacy RNDIS, low-jitter CDC-NCM, and raw-IP CDC-MBIM 1.0 (all with ADB)",
             badge = {
                 StatusPill(
-                    label = if (ncmStatus.mode == "NCM") "NCM ACTIVE" else ncmStatus.mode,
-                    active = ncmStatus.mode == "NCM",
-                    activeColor = AccentCyan
+                    label = when (ncmStatus.mode) {
+                        "MBIM" -> "MBIM ACTIVE"
+                        "NCM" -> "NCM ACTIVE"
+                        else -> ncmStatus.mode
+                    },
+                    active = ncmStatus.mode == "NCM" || ncmStatus.mode == "MBIM",
+                    activeColor = if (ncmStatus.mode == "MBIM") Success else AccentCyan
                 )
             }
         ) {
@@ -291,25 +295,34 @@ fun WiredTetherScreen() {
             InfoRow("Interface & IP", "${ncmStatus.iface.ifBlank { "none" }} (${ncmStatus.operState}) · ${ncmStatus.ipAddr.ifBlank { "unassigned" }}")
             InfoRow(
                 "Services",
-                "ADB=${if (ncmStatus.adbOn) "ON" else "OFF"} · DHCP=${if (ncmStatus.dhcpOn) "ON" else "OFF"} · NAT=${if (ncmStatus.natOn) "ON" else "OFF"} · Up=${ncmStatus.upstream.ifBlank { "none" }}"
+                "ADB=${if (ncmStatus.adbOn) "ON" else "OFF"} · ${if (ncmStatus.mode == "MBIM") "MBIMD" else "DHCP"}=${if (ncmStatus.dhcpOn) "ON" else "OFF"} · NAT=${if (ncmStatus.natOn) "ON" else "OFF"} · Up=${ncmStatus.upstream.ifBlank { "none" }}"
             )
             if (ncmStatus.dns.isNotBlank()) {
                 InfoRow("DNS", ncmStatus.dns)
             }
-            InfoRow("Default on Boot", if (ncmStatus.persistEnabled) "CDC-NCM (auto-restored & retried on boot)" else "RNDIS (stock)")
-            InfoRow("Queue Multiplier (qmult)", "${ncmStatus.qmult} (controls both DL & UL USB request rings)")
-            Spacer(Modifier.height(6.dp))
-            Text("NCM qmult (DL & UL queue depth = qmult × DEFAULT_QLEN):", style = MaterialTheme.typography.labelSmall, color = TextPrimary)
+            InfoRow(
+                "Default on Boot",
+                when {
+                    ncmStatus.mbimPersistEnabled -> "CDC-MBIM (auto-restored with fq_codel 3ms/30ms)"
+                    ncmStatus.persistEnabled -> "CDC-NCM (auto-restored & retried on boot)"
+                    else -> "RNDIS (stock)"
+                }
+            )
+            Spacer(Modifier.height(8.dp))
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                listOf(1 to "1 (Low Jitter)", 4 to "4 (Balanced)", 8 to "8 (Fast)", 16 to "16 (Max)").forEach { (qVal, label) ->
-                    val isSel = ncmStatus.qmult == qVal
+                listOf(
+                    Triple("RNDIS", "RNDIS", true),
+                    Triple("NCM", "CDC-NCM", ncmStatus.ncmCompiled),
+                    Triple("MBIM", "CDC-MBIM", ncmStatus.mbimCompiled)
+                ).forEach { (proto, label, supported) ->
+                    val isSel = ncmStatus.mode == proto
                     FilterChip(
                         selected = isSel,
-                        enabled = !ncmSwitching,
+                        enabled = !ncmSwitching && supported,
                         onClick = {
                             coroutineScope.launch {
                                 ncmSwitching = true
-                                actionMsg = UsbTetherManager.setNcmQmult(qVal, reapply = ncmStatus.mode == "NCM")
+                                actionMsg = UsbTetherManager.setUsbProtocol(proto)
                                 refresh()
                                 ncmSwitching = false
                             }
@@ -317,67 +330,80 @@ fun WiredTetherScreen() {
                         modifier = Modifier.weight(1f),
                         label = {
                             Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                                Text(label, style = MaterialTheme.typography.labelSmall, maxLines = 1, fontSize = 9.sp, fontWeight = if (isSel) FontWeight.Bold else FontWeight.Normal)
+                                Text(
+                                    if (isSel) "● $label" else label,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    maxLines = 1,
+                                    fontWeight = if (isSel) FontWeight.Bold else FontWeight.Normal
+                                )
                             }
                         },
-                        shape = RoundedCornerShape(16.dp),
+                        shape = RoundedCornerShape(18.dp),
                         colors = FilterChipDefaults.filterChipColors(
-                            selectedContainerColor = AccentCyan.copy(alpha = 0.22f),
-                            selectedLabelColor = AccentCyan,
+                            selectedContainerColor = (if (proto == "MBIM") Success else AccentCyan).copy(alpha = 0.22f),
+                            selectedLabelColor = if (proto == "MBIM") Success else AccentCyan,
                             containerColor = DarkPanel,
                             labelColor = TextSecondary
                         ),
                         border = FilterChipDefaults.filterChipBorder(
-                            enabled = !ncmSwitching,
+                            enabled = !ncmSwitching && supported,
                             selected = isSel,
-                            borderColor = if (isSel) AccentCyan.copy(alpha = 0.6f) else DarkCardBorder
+                            borderColor = if (isSel) (if (proto == "MBIM") Success else AccentCyan).copy(alpha = 0.7f) else DarkCardBorder
                         )
                     )
                 }
             }
-            Text(
-                "Lower qmult (1–4) keeps both RX (UL) & TX (DL) rings shallow for lowest jitter; higher qmult (8–16) increases burst throughput on both download and upload.",
-                style = MaterialTheme.typography.labelSmall,
-                color = TextSecondary
-            )
+            Spacer(Modifier.height(6.dp))
+            if (ncmStatus.ncmCompiled) {
+                InfoRow("NCM qmult", "${ncmStatus.qmult} (controls both DL & UL USB request rings)")
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf(1 to "1 (Low)", 4 to "4 (Bal)", 8 to "8 (Fast)", 16 to "16 (Max)").forEach { (qVal, label) ->
+                        val isSel = ncmStatus.qmult == qVal
+                        FilterChip(
+                            selected = isSel,
+                            enabled = !ncmSwitching,
+                            onClick = {
+                                coroutineScope.launch {
+                                    ncmSwitching = true
+                                    actionMsg = UsbTetherManager.setNcmQmult(qVal, reapply = ncmStatus.mode == "NCM")
+                                    refresh()
+                                    ncmSwitching = false
+                                }
+                            },
+                            modifier = Modifier.weight(1f),
+                            label = {
+                                Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                                    Text(label, style = MaterialTheme.typography.labelSmall, maxLines = 1, fontSize = 9.sp, fontWeight = if (isSel) FontWeight.Bold else FontWeight.Normal)
+                                }
+                            },
+                            shape = RoundedCornerShape(16.dp),
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = AccentCyan.copy(alpha = 0.22f),
+                                selectedLabelColor = AccentCyan,
+                                containerColor = DarkPanel,
+                                labelColor = TextSecondary
+                            ),
+                            border = FilterChipDefaults.filterChipBorder(
+                                enabled = !ncmSwitching,
+                                selected = isSel,
+                                borderColor = if (isSel) AccentCyan.copy(alpha = 0.6f) else DarkCardBorder
+                            )
+                        )
+                    }
+                }
+            }
             Spacer(Modifier.height(6.dp))
             Text(
-                "CDC-NCM is the newest, lowest-jitter USB tethering protocol with a built-in Windows 11 driver (UsbNcm.sys) supported by this kernel and USB 2.0 musb-hdrc hardware (ECM/EEM lack Windows inbox drivers; USB4/MBIM aren't supported). Selecting NCM persists across reboots by renaming usb0 → eth0 for Android's native Tethering service and retrying cleanly if boot is still settling.",
+                "CDC-NCM: Windows 11 UsbNcm.sys Ethernet (1.0 ms flat, 0.0 ms jitter). CDC-MBIM: Windows 11 native Cellular (raw IP, no DHCP, tuned fq_codel 3ms/30ms ecn + RPS=0 + TCPMSS). RNDIS: stock legacy fallback. All 3 persist across reboots and keep ADB.",
                 style = MaterialTheme.typography.labelSmall,
                 color = TextSecondary
             )
-            Spacer(Modifier.height(10.dp))
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                ActionButton(
-                    text = if (ncmStatus.mode == "NCM") "Re-apply NCM" else "Switch to NCM",
-                    onClick = {
-                        coroutineScope.launch {
-                            ncmSwitching = true
-                            actionMsg = UsbTetherManager.setNcmMode(true)
-                            refresh()
-                            ncmSwitching = false
-                        }
-                    },
-                    modifier = Modifier.weight(1f),
-                    enabled = !ncmSwitching && ncmStatus.ncmCompiled,
-                    isLoading = ncmSwitching && ncmStatus.mode != "NCM",
-                    icon = Icons.Filled.Usb,
-                    containerColor = AccentCyan
-                )
-                LoadingOutlinedButton(
-                    text = "Restore RNDIS",
-                    onClick = {
-                        coroutineScope.launch {
-                            ncmSwitching = true
-                            actionMsg = UsbTetherManager.setNcmMode(false)
-                            refresh()
-                            ncmSwitching = false
-                        }
-                    },
-                    modifier = Modifier.weight(1f),
-                    isLoading = ncmSwitching && ncmStatus.mode == "NCM",
-                    icon = Icons.Filled.Restore
-                )
+            if (ncmSwitching) {
+                Spacer(Modifier.height(6.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp, color = AccentCyan)
+                    Text("Switching USB protocol… ADB briefly re-enumerates.", style = MaterialTheme.typography.labelSmall, color = AccentCyan)
+                }
             }
         }
 

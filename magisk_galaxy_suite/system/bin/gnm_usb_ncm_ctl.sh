@@ -344,6 +344,11 @@ cmd_enable() {
     # Keep wireless ADB backup reachable during USB re-enumeration
     [ -z "$(getprop service.adb.tcp.port 2>/dev/null)" ] && setprop service.adb.tcp.port 5555 2>/dev/null || true
 
+    # Cleanly stop MBIM if switching away from it
+    if [ -x /data/adb/modules/galaxy_suite_companion/system/bin/gnm_usb_mbim_ctl.sh ] && [ "$(cat "$STATE_DIR/usb_mbim_mode" 2>/dev/null)" = "1" ]; then
+        pkill -x gnm_mbimd 2>/dev/null || true
+        rm -f "$STATE_DIR/usb_mbim_mode" "$STATE_DIR/gnm_mbimd.pid"
+    fi
     # Set NCM flag BEFORE binding UDC so service.sh never races with us
     printf '1\n' > "$FLAG_FILE"
 
@@ -507,8 +512,13 @@ cmd_status() {
     done
     [ -z "$f2" ] && f2=$(readlink "$CFG/f2" 2>/dev/null | sed 's|.*/||')
     mode="OTHER"
+    mbim_comp=0
+    zcat /proc/config.gz 2>/dev/null | grep -q '^CONFIG_USB_F_MBIM=y' && mbim_comp=1
+    mbim_persist=0
+    [ "$(cat "$STATE_DIR/usb_mbim_mode" 2>/dev/null)" = "1" ] && mbim_persist=1
     case "$f1" in
         ncm.gs0) mode="NCM" ;;
+        mbim.gs0) mode="MBIM" ;;
         rndis.gs4) mode="RNDIS" ;;
     esac
     ncm_comp=0
@@ -517,6 +527,8 @@ cmd_status() {
     iface=""
     if [ "$mode" = "NCM" ]; then
         iface=$(get_ncm_iface || true)
+    elif [ "$mode" = "MBIM" ]; then
+        iface="mbim0"
     elif [ -d /sys/class/net/rndis0 ]; then
         iface="rndis0"
     fi
@@ -527,7 +539,9 @@ cmd_status() {
     adb_on=0
     has_adb_link && pidof adbd >/dev/null 2>&1 && adb_on=1
     dhcp_on=0
-    if [ -n "$iface" ] && is_android_tethered "$iface" && [ -n "$ip_addr" ]; then
+    if [ "$mode" = "MBIM" ]; then
+        pidof gnm_mbimd >/dev/null 2>&1 && dhcp_on=1
+    elif [ -n "$iface" ] && is_android_tethered "$iface" && [ -n "$ip_addr" ]; then
         dhcp_on=1
     elif pidof dnsmasq >/dev/null 2>&1 && [ -n "$ip_addr" ]; then
         dhcp_on=1
@@ -567,13 +581,22 @@ cmd_status() {
     emit upstream "$up_if"
     emit dns "$dns_now"
     emit persist "$persist"
+    emit mbim_compiled "$mbim_comp"
+    emit mbim_persist "$mbim_persist"
     emit qmult "$live_qmult"
     emit vid_pid "$(cat "$GADGET/idVendor" 2>/dev/null):$(cat "$GADGET/idProduct" 2>/dev/null)"
 }
 
 case "${1:-status}" in
     enable) cmd_enable ;;
-    disable) restore_rndis_gadget; echo "OK|Restored stock RNDIS+ADB mode." ;;
+    disable)
+        if [ -f "$STATE_DIR/usb_mbim_mode" ]; then
+            pkill -x gnm_mbimd 2>/dev/null || true
+            rm -f "$STATE_DIR/usb_mbim_mode" "$STATE_DIR/gnm_mbimd.pid"
+        fi
+        restore_rndis_gadget 0
+        echo "OK|Restored stock RNDIS+ADB mode."
+        ;;
     reconcile) cmd_reconcile ;;
     set-qmult) shift; cmd_set_qmult "$@" ;;
     status) cmd_status ;;
