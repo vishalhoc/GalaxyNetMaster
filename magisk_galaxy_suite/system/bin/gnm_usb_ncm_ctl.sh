@@ -462,8 +462,8 @@ cmd_enable() {
 cmd_reconcile() {
     [ "$(cat "$FLAG_FILE" 2>/dev/null)" = "1" ] || return 0
     [ "$(getprop sys.boot_completed 2>/dev/null)" = "1" ] || return 0
-    # Never hijack USB while CD-ROM / USB boot-media or USB DAC owns the gadget!
-    if [ -e /data/local/tmp/galaxy_net_master_usb_boot_media.state ] || [ -e /data/adb/galaxy_net_master_usb_dac.state ]; then
+    # Never hijack USB while CD-ROM / USB boot-media, USB DAC, or CDC-MBIM owns the gadget!
+    if [ -e /data/local/tmp/galaxy_net_master_usb_boot_media.state ] || [ -e /data/adb/galaxy_net_master_usb_dac.state ] || [ "$(cat "$STATE_DIR/usb_mbim_mode" 2>/dev/null)" = "1" ]; then
         return 0
     fi
     if [ -f "$LOCK_FILE" ]; then
