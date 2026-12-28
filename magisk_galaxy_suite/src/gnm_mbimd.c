@@ -100,10 +100,10 @@ static const uint8_t UUID_BASIC_CONNECT[16] = {
 	0xb6, 0xb0, 0x13, 0x3e, 0xc2, 0xaa, 0xe6, 0xdf
 };
 
-/* 3d01dcc5-fef5-4d05-9d3a-bef7058e9aaf (MS Basic Connect Extensions) */
+/* 3d01dcc5-fef5-4d05-0d3a-bef7058e9aaf (MS Basic Connect Extensions) */
 static const uint8_t UUID_BASIC_CONNECT_EXT[16] = {
 	0x3d, 0x01, 0xdc, 0xc5, 0xfe, 0xf5, 0x4d, 0x05,
-	0x9d, 0x3a, 0xbe, 0xf7, 0x05, 0x8e, 0x9a, 0xaf
+	0x0d, 0x3a, 0xbe, 0xf7, 0x05, 0x8e, 0x9a, 0xaf
 };
 
 /* 533fbeeb-14fe-4467-9f90-33a223e56c3f (SMS) */
@@ -144,8 +144,8 @@ static uint32_t g_connected = 0;
 static uint32_t g_reg_mode = 1;
 
 /* MBIMEx version negotiation state */
-static uint16_t g_max_ext_ver = 0x0300; /* Default MBIMEx 3.0 (100% Connected + LTE, 5G(NSA)) */
-static uint16_t g_ext_ver = 0x0300;     /* Active negotiated version */
+static uint16_t g_max_ext_ver = 0x0400; /* Default MBIMEx 4.0 (0x0400 descriptor, full V3/V4 + UICC/ATR) */
+static uint16_t g_ext_ver = 0x0400;     /* Active negotiated version */
 
 /* Live radio metrics */
 static uint32_t g_rssi = 20;
@@ -192,6 +192,28 @@ static void write_rel_pair(uint8_t *base, uint32_t pair_off, uint32_t *rel_cur, 
 	put32(base + pair_off, start);
 	put32(base + pair_off + 4, len);
 	*rel_cur = align4(start + len);
+}
+
+static uint32_t write_tlv_wstr(uint8_t *buf, uint32_t off, const char *s) {
+	uint32_t raw_len = put_utf16(buf + off + 8, s);
+	uint32_t pad_len = (4U - (raw_len & 3U)) & 3U;
+	put16(buf + off + 0, 10); /* MBIM_TLV_TYPE_WCHAR_STR */
+	buf[off + 2] = 0;
+	buf[off + 3] = (uint8_t)pad_len;
+	put32(buf + off + 4, raw_len);
+	return off + 8 + raw_len + pad_len;
+}
+
+static uint32_t write_tlv_u16tbl(uint8_t *buf, uint32_t off, const uint16_t *vals, uint32_t cnt) {
+	uint32_t raw_len = cnt * 2U;
+	uint32_t pad_len = (4U - (raw_len & 3U)) & 3U;
+	put16(buf + off + 0, 11); /* MBIM_TLV_TYPE_UINT16_TBL */
+	buf[off + 2] = 0;
+	buf[off + 3] = (uint8_t)pad_len;
+	put32(buf + off + 4, raw_len);
+	for (uint32_t i = 0; i < cnt; i++)
+		put16(buf + off + 8 + i * 2U, vals[i]);
+	return off + 8 + raw_len + pad_len;
 }
 
 static void fmt_uuid(const uint8_t *u, char *out) {
@@ -351,6 +373,28 @@ static void handle_basic_connect_ext(int fd, uint32_t tid, uint32_t cid,
 		send_cmd_done(fd, tid, UUID_BASIC_CONNECT_EXT, cid, MBIM_STATUS_SUCCESS, info, 4);
 		break;
 	}
+	case MS_CID_PROVISIONED_CONTEXT_V2: {
+		/* MBIM_MS_PROVISIONED_CONTEXT_INFO_V2: EC(4) + OL_PAIR(8) + MBIM_MS_CONTEXT_V2 */
+		uint32_t c_off = 12;
+		uint32_t rel = 72;
+		put32(info + 0, 1);
+		put32(info + 4, c_off);
+		put32(info + c_off + 0, 1); /* ContextId = 1 */
+		memcpy(info + c_off + 4, UUID_CONTEXT_INTERNET, 16);
+		put32(info + c_off + 20, 1); /* IPType = IPv4 */
+		put32(info + c_off + 24, 1); /* Enable = Enabled */
+		put32(info + c_off + 28, 0); /* Roaming = All */
+		put32(info + c_off + 32, 0); /* MediaType = CellularOnly */
+		put32(info + c_off + 36, 1); /* Source = Operator */
+		write_rel_pair(info + c_off, 40, &rel, g_apn);
+		put32(info + c_off + 48, 0); put32(info + c_off + 52, 0); /* UserName */
+		put32(info + c_off + 56, 0); put32(info + c_off + 60, 0); /* Password */
+		put32(info + c_off + 64, 0); /* Compression */
+		put32(info + c_off + 68, 0); /* AuthProtocol */
+		put32(info + 8, rel);
+		send_cmd_done(fd, tid, UUID_BASIC_CONNECT_EXT, cid, MBIM_STATUS_SUCCESS, info, c_off + rel);
+		break;
+	}
 	case MS_CID_SYS_CAPS: {
 		/* MBIM_MS_SYS_CAPS_INFO: NumberOfExecutors(4) NumberOfSlots(4) Concurrency(4) ModemId(8) = 20 */
 		put32(info + 0, 1);
@@ -360,11 +404,72 @@ static void handle_basic_connect_ext(int fd, uint32_t tid, uint32_t cid,
 		send_cmd_done(fd, tid, UUID_BASIC_CONNECT_EXT, cid, MBIM_STATUS_SUCCESS, info, 20);
 		break;
 	}
+	case MS_CID_DEVICE_CAPS_V2: {
+		if (g_ext_ver >= 0x0300) {
+			/* MBIM_DEVICE_CAPS_INFO_V3 (MBIMEx 3.0/4.0, Table 4.1):
+			 *   0..3   DeviceType      (1 = Embedded)
+			 *   4..7   CellularClass   (1 = GSM)
+			 *   8..11  VoiceClass      (3 = SimultaneousVoiceAndData)
+			 *  12..15  SimClass        (1 = Removable)
+			 *  16..19  DataClass       (DC_ALL_V2)
+			 *  20..23  SmsCaps         (0x03)
+			 *  24..27  ControlCaps     (0x01)
+			 *  28..35  DataSubClass    (UINT64: 0x03 = 5GENDC | 5GNR)
+			 *  36..39  MaxSessions     (1)
+			 *  40..43  ExecutorIndex   (0)
+			 *  44..47  WcdmaBandClass  (0x91)
+			 *  48..    Named TLVs (4 x WCHAR_STR + 2 x UINT16_TBL)
+			 */
+			static const uint16_t lte_bands[] = { 1, 3, 5, 8, 40, 41 };
+			static const uint16_t nr_bands[]  = { 28, 41, 78 };
+			put32(info + 0, 1);          /* Embedded */
+			put32(info + 4, 1);          /* GSM */
+			put32(info + 8, 3);          /* SimultaneousVoiceAndData */
+			put32(info + 12, 1);         /* Removable */
+			put32(info + 16, DC_ALL_V2); /* DataClass */
+			put32(info + 20, 0x03U);     /* SmsCaps */
+			put32(info + 24, 0x01U);     /* ControlCaps */
+			put32(info + 28, 0x03U);     /* DataSubClass lo: 5GENDC | 5GNR */
+			put32(info + 32, 0x00U);     /* DataSubClass hi */
+			put32(info + 36, 1);         /* MaxSessions */
+			put32(info + 40, 0);         /* ExecutorIndex = 0 */
+			put32(info + 44, 0x91U);     /* WcdmaBandClass (B1, B5, B8) */
+			uint32_t off = 48;
+			/* Exact libmbim V3 TLV order: LteBandClass, NrBandClass, CustomDataClass, DeviceId, FirmwareInfo, HardwareInfo */
+			off = write_tlv_u16tbl(info, off, lte_bands, sizeof(lte_bands) / sizeof(lte_bands[0]));
+			off = write_tlv_u16tbl(info, off, nr_bands, sizeof(nr_bands) / sizeof(nr_bands[0]));
+			off = write_tlv_wstr(info, off, "5G NR");
+			off = write_tlv_wstr(info, off, "350000000000001");
+			off = write_tlv_wstr(info, off, g_baseband);
+			off = write_tlv_wstr(info, off, "SM-M326B");
+			send_cmd_done(fd, tid, UUID_BASIC_CONNECT_EXT, cid, MBIM_STATUS_SUCCESS, info, off);
+		} else {
+			/* MBIM_MS_DEVICE_CAPS_INFO_V2: base(64) + ExecutorIndex(4) + strings */
+			uint32_t cur = 68;
+			put32(info + 0, 1);          /* Embedded */
+			put32(info + 4, 1);          /* GSM */
+			put32(info + 8, 3);          /* SimultaneousVoiceAndData */
+			put32(info + 12, 1);         /* Removable */
+			put32(info + 16, (g_ext_ver >= 0x0200) ? DC_ALL_V2 : DC_ALL_V1);
+			put32(info + 20, 0x03U);     /* SMS PDU send + receive */
+			put32(info + 24, 0x01U);     /* Manual network selection */
+			put32(info + 28, 1);         /* MaxSessions */
+			write_pair(info, 32, &cur, "5G NR");
+			write_pair(info, 40, &cur, "350000000000001");
+			write_pair(info, 48, &cur, g_baseband);
+			write_pair(info, 56, &cur, "SM-M326B");
+			put32(info + 64, 0);         /* ExecutorIndex = 0 */
+			send_cmd_done(fd, tid, UUID_BASIC_CONNECT_EXT, cid, MBIM_STATUS_SUCCESS, info, cur);
+		}
+		break;
+	}
 	case MS_CID_DEVICE_SLOT_MAPPINGS: {
-		/* ElementCount(4) + 1 x SlotIndex(4) = 8 */
+		/* MBIM_MS_DEVICE_SLOT_MAPPING_INFO: MapCount(4) + OL_PAIR(8) + SlotIndex(4) = 16 */
 		put32(info + 0, 1);
-		put32(info + 4, 0);
-		send_cmd_done(fd, tid, UUID_BASIC_CONNECT_EXT, cid, MBIM_STATUS_SUCCESS, info, 8);
+		put32(info + 4, 12);
+		put32(info + 8, 4);
+		put32(info + 12, 0);
+		send_cmd_done(fd, tid, UUID_BASIC_CONNECT_EXT, cid, MBIM_STATUS_SUCCESS, info, 16);
 		break;
 	}
 	case MS_CID_SLOT_INFO_STATUS: {
@@ -383,27 +488,59 @@ static void handle_basic_connect_ext(int fd, uint32_t tid, uint32_t cid,
 		break;
 	}
 	case MS_CID_LTE_ATTACH_STATUS: {
-		/* LteAttachState(4: 1=Attached) + IpType(4: 1=IPv4) + AccessString(8) + UserName(8) + Pass(8) + Comp(4) + Auth(4) + NwError(4) = 44 */
-		uint32_t cur = 44;
-		put32(info + 0, 1); /* Attached */
-		put32(info + 4, 1); /* IPv4 */
-		write_pair(info, 8, &cur, g_apn);
-		put32(info + 16, 0); put32(info + 20, 0);
-		put32(info + 24, 0); put32(info + 28, 0);
-		put32(info + 32, 0);
-		put32(info + 36, 0);
-		put32(info + 40, 0);
-		send_cmd_done(fd, tid, UUID_BASIC_CONNECT_EXT, cid, MBIM_STATUS_SUCCESS, info, cur);
+		if (g_ext_ver >= 0x0300) {
+			/* V3: LteAttachState(0) NwError(4) IpType(8) AccessString(12,16) UserName(20,24) Pass(28,32) Comp(36) Auth(40) */
+			uint32_t cur = 44;
+			put32(info + 0, 1); /* Attached */
+			put32(info + 4, 0); /* NwError = 0 */
+			put32(info + 8, 1); /* IPv4 */
+			write_pair(info, 12, &cur, g_apn);
+			put32(info + 20, 0); put32(info + 24, 0);
+			put32(info + 28, 0); put32(info + 32, 0);
+			put32(info + 36, 0);
+			put32(info + 40, 0);
+			send_cmd_done(fd, tid, UUID_BASIC_CONNECT_EXT, cid, MBIM_STATUS_SUCCESS, info, cur);
+		} else {
+			/* V1: LteAttachState(0) IpType(4) AccessString(8,12) UserName(16,20) Pass(24,28) Comp(32) Auth(36) NwError(40) */
+			uint32_t cur = 44;
+			put32(info + 0, 1); /* Attached */
+			put32(info + 4, 1); /* IPv4 */
+			write_pair(info, 8, &cur, g_apn);
+			put32(info + 16, 0); put32(info + 20, 0);
+			put32(info + 24, 0); put32(info + 28, 0);
+			put32(info + 32, 0);
+			put32(info + 36, 0);
+			put32(info + 40, 0);
+			send_cmd_done(fd, tid, UUID_BASIC_CONNECT_EXT, cid, MBIM_STATUS_SUCCESS, info, cur);
+		}
 		break;
 	}
 	case MS_CID_MODEM_CONFIGURATION: {
-		/* V3+: ConfigurationStatus(4: 2=Completed) + TLV trailing empty */
+		/* V3+: ConfigurationStatus(4: 2=Completed) + ConfigurationName (tlv-string) */
 		put32(info + 0, 2);
-		send_cmd_done(fd, tid, UUID_BASIC_CONNECT_EXT, cid, MBIM_STATUS_SUCCESS, info, 4);
+		uint32_t off = write_tlv_wstr(info, 4, "Default");
+		send_cmd_done(fd, tid, UUID_BASIC_CONNECT_EXT, cid, MBIM_STATUS_SUCCESS, info, off);
+		break;
+	}
+	case MS_CID_REGISTRATION_PARAMETERS: {
+		/* V3+: MicoMode(4) DrxCycle(4) LadnInfo(4) DefaultPduActivationHint(4) ReRegisterIfNeeded(4) + optional TLVs */
+		if (cmd_type == 1 && in_len >= 20) {
+			uint32_t copy_len = (in_len <= sizeof(info)) ? in_len : (uint32_t)sizeof(info);
+			memcpy(info, in, copy_len);
+			put32(info + 16, 0); /* ReRegisterIfNeeded = FALSE */
+			send_cmd_done(fd, tid, UUID_BASIC_CONNECT_EXT, cid, MBIM_STATUS_SUCCESS, info, copy_len);
+		} else {
+			put32(info + 0, 0);  /* MicoMode = Disabled */
+			put32(info + 4, 0);  /* DrxCycle = NotSupported */
+			put32(info + 8, 0);  /* LadnInfo = NotSupported */
+			put32(info + 12, 0); /* DefaultPduActivationHint = Unknown */
+			put32(info + 16, 0); /* ReRegisterIfNeeded = FALSE */
+			send_cmd_done(fd, tid, UUID_BASIC_CONNECT_EXT, cid, MBIM_STATUS_SUCCESS, info, 20);
+		}
 		break;
 	}
 	case MS_CID_WAKE_REASON: {
-		/* WakeType(4: 0=None) + SessionId(4) + WakePacketOffset(4) + WakePacketSize(4) = 16 */
+		/* V3+: WakeType(4: 0=None) + SessionId(4) + WakeTlv(8: empty) = 16 */
 		send_cmd_done(fd, tid, UUID_BASIC_CONNECT_EXT, cid, MBIM_STATUS_SUCCESS, info, 16);
 		break;
 	}
@@ -696,10 +833,10 @@ static void handle_basic_connect(int fd, uint32_t tid, uint32_t cid,
 	}
 	case CID_DEVICE_SERVICES: {
 		static const uint32_t bc_cids[]   = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16, 19 };
-		static const uint32_t ext_cids[]  = { 1, 3, 4, 5, 6, 7, 8, 15, 16, 18 };
+		static const uint32_t ext_cids[]  = { 1, 3, 4, 5, 6, 7, 8, 15, 16, 17, 18 };
 		static const uint32_t sms_cids[]  = { 1, 2, 3, 4, 5 };
 		static const uint32_t ussd_cids[] = { 1 };
-		static const uint32_t uicc_cids[] = { 7 };
+		static const uint32_t uicc_cids[] = { 1, 7 };
 		uint32_t bc_n = sizeof(bc_cids) / sizeof(bc_cids[0]);
 		uint32_t ex_n = sizeof(ext_cids) / sizeof(ext_cids[0]);
 		uint32_t sm_n = sizeof(sms_cids) / sizeof(sms_cids[0]);
@@ -756,21 +893,34 @@ static void handle_basic_connect(int fd, uint32_t tid, uint32_t cid,
 }
 
 static void handle_uicc_low_level(int fd, uint32_t tid, uint32_t cid) {
+	if (cid == 1) {
+		/* MBIM_CID_MS_UICC_ATR: AtrSize(4) + AtrOffset(4) + AtrData */
+		static const uint8_t atr[] = {
+			0x3B, 0x9F, 0x95, 0x80, 0x1F, 0xC7, 0x80, 0x31,
+			0xE0, 0x73, 0xFE, 0x21, 0x1B, 0x67, 0x4A, 0x4C
+		};
+		uint8_t info[64];
+		memset(info, 0, sizeof(info));
+		put32(info + 0, (uint32_t)sizeof(atr)); /* AtrSize first */
+		put32(info + 4, 8);                      /* AtrOffset */
+		memcpy(info + 8, atr, sizeof(atr));
+		send_cmd_done(fd, tid, UUID_MS_UICC_LOW_LEVEL, cid, MBIM_STATUS_SUCCESS, info, 8 + (uint32_t)sizeof(atr));
+		return;
+	}
 	if (cid != 7) {
 		send_cmd_done(fd, tid, UUID_MS_UICC_LOW_LEVEL, cid, MBIM_STATUS_NO_DEVICE_SUPPORT, NULL, 0);
 		return;
 	}
-	/* MBIM_UICC_APP_LIST (cid=7): 1 USIM application (A0000000871002) */
+	/* MBIM_UICC_APP_LIST (cid=7): exact MbimUiccApplication layout from libmbim */
 	static const uint8_t usim_aid[7] = { 0xA0, 0x00, 0x00, 0x00, 0x87, 0x10, 0x02 };
-	static const uint8_t pin_ref[1]  = { 0x01 };
-	static const uint8_t mf_path[2]  = { 0x3F, 0x00 };
-	static const char app_name[] = "USIM";
+	static const uint8_t pin_refs[2] = { 0x01, 0x81 };
+	static const char app_name[] = "USIM"; /* null-terminated UTF-8 */
 	uint8_t info[256];
 	memset(info, 0, sizeof(info));
 
 	uint32_t app_off = 24; /* header(16) + 1 OL_PAIR(8) */
 	uint8_t *app = info + app_off;
-	uint32_t rel = 36; /* AppType(4) + 4 pairs(32) */
+	uint32_t rel = 32; /* AppType(4) + AppId(8) + AppName(8) + PinKeyRefCount(4) + PinKeyRefs(8) */
 	put32(app + 0, 2); /* MBIMUiccAppTypeUSim */
 
 	uint32_t aid_off = align4(rel);
@@ -779,23 +929,19 @@ static void handle_uicc_low_level(int fd, uint32_t tid, uint32_t cid) {
 	put32(app + 8, sizeof(usim_aid));
 	rel = align4(aid_off + sizeof(usim_aid));
 
-	uint32_t pin_off = rel;
-	memcpy(app + pin_off, pin_ref, sizeof(pin_ref));
-	put32(app + 12, pin_off);
-	put32(app + 16, sizeof(pin_ref));
-	rel = align4(pin_off + sizeof(pin_ref));
-
-	uint32_t path_off = rel;
-	memcpy(app + path_off, mf_path, sizeof(mf_path));
-	put32(app + 20, path_off);
-	put32(app + 24, sizeof(mf_path));
-	rel = align4(path_off + sizeof(mf_path));
-
 	uint32_t name_off = rel;
-	memcpy(app + name_off, app_name, sizeof(app_name) - 1);
-	put32(app + 28, name_off);
-	put32(app + 32, sizeof(app_name) - 1);
-	rel = align4(name_off + sizeof(app_name) - 1);
+	memcpy(app + name_off, app_name, sizeof(app_name));
+	put32(app + 12, name_off);
+	put32(app + 16, sizeof(app_name));
+	rel = align4(name_off + sizeof(app_name));
+
+	put32(app + 20, sizeof(pin_refs)); /* PinKeyReferenceCount = 2 */
+
+	uint32_t pin_off = rel;
+	memcpy(app + pin_off, pin_refs, sizeof(pin_refs));
+	put32(app + 24, pin_off);
+	put32(app + 28, sizeof(pin_refs));
+	rel = align4(pin_off + sizeof(pin_refs));
 
 	put32(info + 0, 1);       /* Version = 1 */
 	put32(info + 4, 1);       /* AppCount = 1 */
