@@ -172,16 +172,18 @@ untether_usb() {
 
 tune_mbim_link() {
     [ -d /sys/class/net/mbim0 ] || return 1
-    "$IP_BIN" link set dev mbim0 txqueuelen 2000 2>/dev/null || true
+    "$IP_BIN" link set dev mbim0 txqueuelen 2500 2>/dev/null || true
     # Disable RPS/XPS spraying on single-queue USB link for flat 0.0 ms jitter
     for q in /sys/class/net/mbim0/queues/rx-*/rps_cpus /sys/class/net/mbim0/queues/tx-*/xps_cpus; do
         [ -w "$q" ] && echo 0 > "$q" 2>/dev/null || true
     done
+    # Enable adaptive zero-latency NTB TX aggregation (150us) on kernel v55+
+    [ -w "$MBIM_FUNC/agg_us" ] && echo 150 > "$MBIM_FUNC/agg_us" 2>/dev/null || true
     if [ -x "$TC_BIN" ]; then
         cur_q=$("$TC_BIN" qdisc show dev mbim0 2>/dev/null)
         case "$cur_q" in
-            *"qdisc fq_codel "*"target 3ms"*) ;;
-            *) "$TC_BIN" qdisc replace dev mbim0 root fq_codel limit 1024 target 3ms interval 30ms quantum 1500 ecn 2>/dev/null || true ;;
+            *"qdisc fq_codel "*"limit 2048p"*"target 5ms"*) ;;
+            *) "$TC_BIN" qdisc replace dev mbim0 root fq_codel limit 2048 target 5ms interval 50ms quantum 1514 ecn 2>/dev/null || true ;;
         esac
     fi
 }
@@ -205,7 +207,7 @@ setup_mbim_net() {
     "$IP_BIN" addr flush dev mbim0 2>/dev/null || true
     # Apply fq_codel while mbim0 is DOWN (zero live dev_deactivate/fq_codel_reset race!)
     "$IP_BIN" link set dev mbim0 down 2>/dev/null || true
-    "$IP_BIN" link set dev mbim0 mtu 1500 txqueuelen 2000 2>/dev/null || true
+    "$IP_BIN" link set dev mbim0 mtu 1500 txqueuelen 2500 2>/dev/null || true
     tune_mbim_link
     "$IP_BIN" link set dev mbim0 up 2>/dev/null || return 1
     "$IP_BIN" addr add "$MBIM_GW/24" dev mbim0 2>/dev/null || true
@@ -232,7 +234,7 @@ setup_mbim_net() {
     printf '%s\n' "$up_if" > "$MBIM_UP_FILE"
     sleep 0.4
     ensure_mbim_rules "$up_if"
-    log_mbim "MBIM optimized net+daemon ready: mbim0=$MBIM_GW/24 client=$MBIM_CLIENT up=$up_if dns=$dns1,$dns2 op='$op' qdisc=fq_codel(3ms/30ms)"
+    log_mbim "MBIM optimized net+daemon ready: mbim0=$MBIM_GW/24 client=$MBIM_CLIENT up=$up_if dns=$dns1,$dns2 op='$op' qdisc=fq_codel(5ms/50ms/2048)"
     return 0
 }
 
@@ -287,6 +289,7 @@ cmd_enable() {
 
     ext_ver=$(get_mbim_ext_ver)
     [ -w "$MBIM_FUNC/ext_version" ] && echo "$ext_ver" > "$MBIM_FUNC/ext_version" 2>/dev/null || true
+    [ -w "$MBIM_FUNC/agg_us" ] && echo 150 > "$MBIM_FUNC/agg_us" 2>/dev/null || true
     ln_ok=0
     lw=0
     while [ "$lw" -lt 8 ]; do

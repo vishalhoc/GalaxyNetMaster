@@ -155,6 +155,8 @@ static uint32_t g_nr_rsrp_code = 127; /* unknown until parsed */
 static uint32_t g_nr_snr_code = 128;
 static uint32_t g_has_nr = 0;
 static uint32_t g_active_dc = DC_LTE;
+static uint64_t g_dl_bps = 400000000ULL;
+static uint64_t g_ul_bps = 150000000ULL;
 static time_t g_last_refresh = 0;
 static uint32_t g_pin_log_cnt = 0;
 
@@ -250,19 +252,24 @@ static uint32_t encode_snr(int db) {
 
 static void refresh_live_state(void) {
 	time_t now = time(NULL);
-	if (now - g_last_refresh < 5) return;
+	if (g_last_refresh != 0 && (now - g_last_refresh) < (g_has_nr ? 5 : 2)) return;
 	g_last_refresh = now;
 
-	char tmp[1024];
+	uint32_t prev_dc = g_active_dc;
+	uint32_t prev_nr = g_has_nr;
+	uint64_t prev_dl = g_dl_bps;
+
+	char tmp[512];
 	read_cmd_line("getprop gsm.network.type 2>/dev/null | cut -d, -f1", tmp, sizeof(tmp));
-	if (strstr(tmp, "NR")) g_active_dc = (g_ext_ver >= 0x0200) ? DC_5G_NSA : (DC_LTE | DC_CUSTOM);
+	if (strstr(tmp, "NR")) g_active_dc = (g_ext_ver >= 0x0200) ? (DC_LTE | DC_5G_NSA) : (DC_LTE | DC_CUSTOM);
 	else if (strstr(tmp, "LTE")) g_active_dc = DC_LTE;
 	else if (strstr(tmp, "HSPAP") || strstr(tmp, "HSPA")) g_active_dc = DC_HSDPA | DC_HSUPA;
 	else if (strstr(tmp, "UMTS")) g_active_dc = DC_UMTS;
 	else if (strstr(tmp, "EDGE")) g_active_dc = DC_EDGE;
 	else if (strstr(tmp, "GPRS")) g_active_dc = DC_GPRS;
 
-	read_cmd_line("dumpsys telephony.registry 2>/dev/null | grep -m1 'CellSignalStrengthLte:'", tmp, sizeof(tmp));
+	/* Compact regex extraction avoids any buffer truncation on Samsung's single-line dump */
+	read_cmd_line("dumpsys telephony.registry 2>/dev/null | grep -m1 'CellSignalStrengthLte:' | grep -oE 'rssi=-?[0-9]+|rsrp=-?[0-9]+|rssnr=-?[0-9]+|ssRsrp = -?[0-9]+|ssSinr = -?[0-9]+' | tr '\\n' ' '", tmp, sizeof(tmp));
 	if (tmp[0]) {
 		char *p;
 		if ((p = strstr(tmp, "rssi=")) != NULL) {
@@ -286,7 +293,7 @@ static void refresh_live_state(void) {
 			if (dbm >= -156 && dbm <= -31) {
 				g_nr_rsrp_code = encode_rsrp(dbm);
 				g_has_nr = 1;
-				if (g_ext_ver >= 0x0200) g_active_dc |= DC_5G_NSA;
+				if (g_ext_ver >= 0x0200) g_active_dc = DC_LTE | DC_5G_NSA;
 			} else {
 				g_has_nr = 0;
 			}
@@ -295,6 +302,29 @@ static void refresh_live_state(void) {
 			int db = atoi(p + 9);
 			if (db >= -30 && db <= 50) g_nr_snr_code = encode_snr(db);
 		}
+	}
+
+	/* Parse live cellular rmnet0 link bandwidth only (compact output, zero truncation) */
+	read_cmd_line("dumpsys connectivity 2>/dev/null | grep -m1 'rmnet0' | grep -oE 'Link(Up|Dn)Bandwidth>=[0-9]+Kbps' | tr '\\n' ' '", tmp, sizeof(tmp));
+	if (tmp[0]) {
+		char *p;
+		if ((p = strstr(tmp, "LinkDnBandwidth>=")) != NULL) {
+			uint64_t kbps = strtoull(p + 17, NULL, 10);
+			if (kbps > 1000 && kbps < 10000000ULL) g_dl_bps = kbps * 1000ULL;
+		}
+		if ((p = strstr(tmp, "LinkUpBandwidth>=")) != NULL) {
+			uint64_t kbps = strtoull(p + 17, NULL, 10);
+			if (kbps > 500 && kbps < 5000000ULL) g_ul_bps = kbps * 1000ULL;
+		}
+	}
+	if (g_has_nr) {
+		if (g_dl_bps < 400000000ULL) g_dl_bps = 400000000ULL;
+		if (g_ul_bps < 150000000ULL) g_ul_bps = 150000000ULL;
+	}
+	if (prev_dc != g_active_dc || prev_nr != g_has_nr || prev_dl != g_dl_bps) {
+		fprintf(stderr, "gnm_mbimd: radio dc=0x%x nr=%u rssi=%u ul=%llu dl=%llu bps\n",
+			g_active_dc, g_has_nr, g_rssi,
+			(unsigned long long)g_ul_bps, (unsigned long long)g_dl_bps);
 	}
 }
 
@@ -679,8 +709,10 @@ static void handle_basic_connect(int fd, uint32_t tid, uint32_t cid,
 		put32(info + 0, 0);
 		put32(info + 4, 2); /* Attached */
 		put32(info + 8, g_active_dc);
-		put32(info + 12, 100000000U); put32(info + 16, 0);
-		put32(info + 20, 400000000U); put32(info + 24, 0);
+		put32(info + 12, (uint32_t)(g_ul_bps & 0xFFFFFFFFULL));
+		put32(info + 16, (uint32_t)(g_ul_bps >> 32));
+		put32(info + 20, (uint32_t)(g_dl_bps & 0xFFFFFFFFULL));
+		put32(info + 24, (uint32_t)(g_dl_bps >> 32));
 		if (g_ext_ver >= 0x0300) {
 			/* MBIM_PACKET_SERVICE_INFO_V3: FrequencyRange(4) + CurrentDataSubClass(4) + Tai(offset/size or 0) */
 			put32(info + 28, g_has_nr ? 1U : 0U); /* FR1 sub-6 */
@@ -952,23 +984,221 @@ static void handle_uicc_low_level(int fd, uint32_t tid, uint32_t cid) {
 	send_cmd_done(fd, tid, UUID_MS_UICC_LOW_LEVEL, cid, MBIM_STATUS_SUCCESS, info, app_off + rel);
 }
 
-static void handle_sms(int fd, uint32_t tid, uint32_t cid) {
-	uint8_t info[64];
+struct gnm_sms_entry {
+	uint32_t id;
+	char addr[40];
+	char body[160];
+	uint64_t date_ms;
+};
+
+#define GNM_MAX_SMS 8
+static struct gnm_sms_entry g_sms[GNM_MAX_SMS];
+static uint32_t g_sms_count = 0;
+static time_t g_sms_refresh = 0;
+
+static void refresh_sms_inbox(void) {
+	time_t now = time(NULL);
+	if (now - g_sms_refresh < 10) return;
+	g_sms_refresh = now;
+
+	FILE *fp = popen("content query --uri content://sms/inbox --projection _id:address:date:body --sort 'date DESC' 2>/dev/null", "r");
+	if (!fp) return;
+	g_sms_count = 0;
+	char line[512];
+	while (fgets(line, sizeof(line), fp) && g_sms_count < GNM_MAX_SMS) {
+		if (strncmp(line, "Row:", 4) != 0) continue;
+		char *pid = strstr(line, "_id=");
+		char *pa  = strstr(line, "address=");
+		char *pd  = strstr(line, "date=");
+		char *pb  = strstr(line, "body=");
+		if (!pid || !pa || !pd || !pb) continue;
+		struct gnm_sms_entry *e = &g_sms[g_sms_count];
+		memset(e, 0, sizeof(*e));
+		e->id = (uint32_t)strtoul(pid + 4, NULL, 10);
+		e->date_ms = strtoull(pd + 5, NULL, 10);
+		const char *as = pa + 8;
+		size_t al = 0;
+		while (as[al] && as[al] != ',' && al < sizeof(e->addr) - 1) {
+			e->addr[al] = as[al];
+			al++;
+		}
+		const char *bs = pb + 5;
+		size_t bl = 0;
+		while (bs[bl] && bs[bl] != '\n' && bs[bl] != '\r' && bl < sizeof(e->body) - 1) {
+			e->body[bl] = bs[bl];
+			bl++;
+		}
+		g_sms_count++;
+	}
+	pclose(fp);
+}
+
+static uint8_t bcd_swap(int v) {
+	return (uint8_t)(((v % 10) << 4) | (v / 10));
+}
+
+static uint32_t utf8_to_ucs2_be(const char *s, uint8_t *out, uint32_t max_bytes) {
+	uint32_t n = 0;
+	const unsigned char *p = (const unsigned char *)s;
+	while (*p && n + 2 <= max_bytes) {
+		uint32_t cp;
+		if (*p < 0x80) { cp = *p++; }
+		else if ((*p & 0xE0) == 0xC0 && p[1]) { cp = ((*p & 0x1F) << 6) | (p[1] & 0x3F); p += 2; }
+		else if ((*p & 0xF0) == 0xE0 && p[1] && p[2]) { cp = ((*p & 0x0F) << 12) | ((p[1] & 0x3F) << 6) | (p[2] & 0x3F); p += 3; }
+		else { cp = '?'; p++; }
+		out[n++] = (uint8_t)((cp >> 8) & 0xFF);
+		out[n++] = (uint8_t)(cp & 0xFF);
+	}
+	return n;
+}
+
+static uint32_t encode_sms_deliver_pdu(const struct gnm_sms_entry *e, uint8_t *pdu, uint32_t max_len) {
+	uint32_t pos = 0;
+	if (max_len < 160) return 0;
+	pdu[pos++] = 0x00; /* SCA len = 0 (use default SMSC) */
+	pdu[pos++] = 0x04; /* SMS-DELIVER (MTI=00, MMS=1) */
+
+	/* Check if numeric address or alphanumeric sender */
+	int all_digits = 1;
+	const char *a = e->addr;
+	int intl = 0;
+	if (*a == '+') { intl = 1; a++; }
+	size_t alen = strlen(a);
+	if (alen == 0) { a = "SMS"; alen = 3; all_digits = 0; }
+	for (size_t i = 0; i < alen; i++) {
+		if (a[i] < '0' || a[i] > '9') { all_digits = 0; break; }
+	}
+	if (all_digits && alen <= 20) {
+		pdu[pos++] = (uint8_t)alen;
+		pdu[pos++] = intl ? 0x91 : 0x81;
+		for (size_t i = 0; i < alen; i += 2) {
+			uint8_t lo = (uint8_t)(a[i] - '0');
+			uint8_t hi = (i + 1 < alen) ? (uint8_t)(a[i + 1] - '0') : 0x0F;
+			pdu[pos++] = (uint8_t)((hi << 4) | lo);
+		}
+	} else {
+		/* Alphanumeric GSM-7 packed TP-OA (max 11 chars) */
+		if (alen > 11) alen = 11;
+		uint32_t septets = (uint32_t)alen;
+		uint32_t nbits = septets * 7U;
+		uint32_t nbytes = (nbits + 7U) / 8U;
+		pdu[pos++] = (uint8_t)((nbits + 3U) / 4U); /* semi-octets */
+		pdu[pos++] = 0xD0; /* Alphanumeric, unknown numbering plan */
+		memset(pdu + pos, 0, nbytes);
+		uint32_t bit = 0;
+		for (uint32_t i = 0; i < septets; i++) {
+			uint8_t ch = (uint8_t)(a[i] & 0x7F);
+			for (int b = 0; b < 7; b++) {
+				if (ch & (1U << b))
+					pdu[pos + (bit >> 3)] |= (uint8_t)(1U << (bit & 7));
+				bit++;
+			}
+		}
+		pos += nbytes;
+	}
+
+	pdu[pos++] = 0x00; /* TP-PID */
+	pdu[pos++] = 0x08; /* TP-DCS = UCS-2 (supports ASCII, OTPs, Hindi, symbols) */
+
+	time_t ts = (time_t)(e->date_ms / 1000ULL);
+	struct tm tmv;
+	gmtime_r(&ts, &tmv);
+	pdu[pos++] = bcd_swap(tmv.tm_year % 100);
+	pdu[pos++] = bcd_swap(tmv.tm_mon + 1);
+	pdu[pos++] = bcd_swap(tmv.tm_mday);
+	pdu[pos++] = bcd_swap(tmv.tm_hour);
+	pdu[pos++] = bcd_swap(tmv.tm_min);
+	pdu[pos++] = bcd_swap(tmv.tm_sec);
+	pdu[pos++] = 0x00; /* TZ = UTC */
+
+	uint32_t udl_max = (max_len - pos - 1);
+	if (udl_max > 134) udl_max = 134; /* single SMS-DELIVER limit */
+	uint32_t udl = utf8_to_ucs2_be(e->body, pdu + pos + 1, udl_max);
+	pdu[pos++] = (uint8_t)udl;
+	pos += udl;
+	return pos;
+}
+
+static void handle_sms(int fd, uint32_t tid, uint32_t cid, uint32_t cmd_type,
+                       const uint8_t *in, uint32_t in_len) {
+	uint8_t info[3584];
 	memset(info, 0, sizeof(info));
+	refresh_sms_inbox();
+
 	switch (cid) {
 	case CID_SMS_CONFIGURATION:
-		put32(info + 0, 1); put32(info + 4, 0); put32(info + 8, 50);
+		/* SmsStorageState(1=Initialized), Format(0=PDU), MaxMessages(100), CdmaShortMessageSize(160), ScAddress */
+		put32(info + 0, 1);
+		put32(info + 4, 0);
+		put32(info + 8, 100);
+		put32(info + 12, 160);
+		put32(info + 16, 0);
+		put32(info + 20, 0);
 		send_cmd_done(fd, tid, UUID_SMS, cid, MBIM_STATUS_SUCCESS, info, 24);
 		break;
 	case CID_SMS_STORE_STATUS:
+		/* Flag(4: 0x02=NewMessage if non-empty), MessageIndex(4: latest) */
+		put32(info + 0, (g_sms_count > 0) ? 0x02U : 0x00U);
+		put32(info + 4, (g_sms_count > 0) ? g_sms[0].id : 0U);
 		send_cmd_done(fd, tid, UUID_SMS, cid, MBIM_STATUS_SUCCESS, info, 8);
 		break;
-	case CID_SMS_READ:
-		send_cmd_done(fd, tid, UUID_SMS, cid, MBIM_STATUS_SUCCESS, info, 8);
+	case CID_SMS_READ: {
+		/* Request: Format(4), Flag(4: 0=All, 1=Index, 2=New, 3=Old, 4=Sent, 5=Draft), MessageIndex(4) */
+		uint32_t flag = (in_len >= 8) ? get32(in + 4) : 0;
+		uint32_t req_idx = (in_len >= 12) ? get32(in + 8) : 0;
+		uint32_t cnt = 0;
+		if (flag == 4 || flag == 5) {
+			send_cmd_done(fd, tid, UUID_SMS, cid, MBIM_STATUS_SUCCESS, info, 8);
+			break;
+		}
+		/* Build up to 8 MBIM_SMS_PDU_RECORD entries */
+		uint32_t recs_start = 8 + GNM_MAX_SMS * 8;
+		uint32_t cur = recs_start;
+		for (uint32_t i = 0; i < g_sms_count && cnt < GNM_MAX_SMS; i++) {
+			if (flag == 1 && req_idx != 0 && g_sms[i].id != req_idx) continue;
+			uint8_t pdu[192];
+			uint32_t pdu_len = encode_sms_deliver_pdu(&g_sms[i], pdu, sizeof(pdu));
+			if (pdu_len == 0) continue;
+			uint32_t rec_sz = align4(16 + pdu_len);
+			if (cur + rec_sz > sizeof(info)) break;
+			/* Header OL_PAIR at 8 + cnt*8 */
+			put32(info + 8 + cnt * 8 + 0, cur);
+			put32(info + 8 + cnt * 8 + 4, 16 + pdu_len);
+			/* MBIM_SMS_PDU_RECORD: MessageIndex(4), MessageStatus(4: 1=Old/0=New), PduDataOffset(4), PduDataLength(4) */
+			put32(info + cur + 0, g_sms[i].id);
+			put32(info + cur + 4, (i == 0) ? 0U : 1U);
+			put32(info + cur + 8, 16);
+			put32(info + cur + 12, pdu_len);
+			memcpy(info + cur + 16, pdu, pdu_len);
+			cur += rec_sz;
+			cnt++;
+		}
+		/* Shift OL_PAIR table compactly if cnt < GNM_MAX_SMS? No, unused pairs stay zero if Format/EC drives loop */
+		if (cnt == 0) {
+			send_cmd_done(fd, tid, UUID_SMS, cid, MBIM_STATUS_SUCCESS, info, 8);
+		} else {
+			/* Rebuild cleanly packed OL_PAIR table at offset 8 */
+			uint32_t hdr_end = 8 + cnt * 8;
+			uint32_t shift = recs_start - hdr_end;
+			if (shift > 0) {
+				memmove(info + hdr_end, info + recs_start, cur - recs_start);
+				for (uint32_t i = 0; i < cnt; i++) {
+					uint32_t old_off = get32(info + 8 + i * 8);
+					put32(info + 8 + i * 8, old_off - shift);
+				}
+				cur -= shift;
+			}
+			put32(info + 0, 0); /* Format = PDU */
+			put32(info + 4, cnt);
+			fprintf(stderr, "gnm_mbimd: SMS read flag=%u cnt=%u bytes=%u\n", flag, cnt, cur);
+			send_cmd_done(fd, tid, UUID_SMS, cid, MBIM_STATUS_SUCCESS, info, cur);
+		}
 		break;
+	}
 	case CID_SMS_SEND:
-		put32(info + 0, 1);
-		send_cmd_done(fd, tid, UUID_SMS, cid, MBIM_STATUS_SUCCESS, info, 4);
+		(void)cmd_type;
+		fprintf(stderr, "gnm_mbimd: SMS send requested len=%u (read-only inbox bridge)\n", in_len);
+		send_cmd_done(fd, tid, UUID_SMS, cid, MBIM_STATUS_NO_DEVICE_SUPPORT, NULL, 0);
 		break;
 	case CID_SMS_DELETE:
 		send_cmd_done(fd, tid, UUID_SMS, cid, MBIM_STATUS_SUCCESS, NULL, 0);
@@ -1057,8 +1287,8 @@ int main(int argc, char **argv) {
 				fprintf(stderr, "gnm_mbimd: EXT cid=%u type=%u len=%u tid=%u\n", cid, cmd_type, in_len, tid);
 				handle_basic_connect_ext(fd, tid, cid, cmd_type, in, in_len);
 			} else if (memcmp(uuid, UUID_SMS, 16) == 0) {
-				fprintf(stderr, "gnm_mbimd: SMS cid=%u type=%u tid=%u\n", cid, cmd_type, tid);
-				handle_sms(fd, tid, cid);
+				fprintf(stderr, "gnm_mbimd: SMS cid=%u type=%u len=%u tid=%u\n", cid, cmd_type, in_len, tid);
+				handle_sms(fd, tid, cid, cmd_type, in, in_len);
 			} else if (memcmp(uuid, UUID_MS_UICC_LOW_LEVEL, 16) == 0) {
 				fprintf(stderr, "gnm_mbimd: UICC cid=%u type=%u tid=%u\n", cid, cmd_type, tid);
 				handle_uicc_low_level(fd, tid, cid);
