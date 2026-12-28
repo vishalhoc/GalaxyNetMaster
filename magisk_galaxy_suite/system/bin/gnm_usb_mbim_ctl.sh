@@ -148,8 +148,14 @@ setup_mbim_net() {
     dns2=$(printf '%s\n' "$dns_lines" | sed -n '2p')
     [ -z "$dns1" ] && dns1="1.1.1.1"
     [ -z "$dns2" ] && dns2="8.8.8.8"
-    op=$(getprop gsm.operator.alpha 2>/dev/null | tr ',' ' ' | sed 's/^ *//;s/ *$//')
+    op=$(getprop gsm.operator.alpha 2>/dev/null | cut -d, -f1 | sed 's/^ *//;s/ *$//')
     [ -z "$op" ] && op="5G NR"
+    plmn=$(getprop gsm.operator.numeric 2>/dev/null | cut -d, -f1 | tr -dc '0-9')
+    [ -z "$plmn" ] && plmn="40496"
+    apn=$(getprop ril.attach.apn 2>/dev/null | cut -d, -f1 | sed 's/^ *//;s/ *$//')
+    [ -z "$apn" ] && apn="internet"
+    bb=$(getprop gsm.version.baseband 2>/dev/null | cut -d, -f1 | sed 's/^ *//;s/ *$//')
+    [ -z "$bb" ] && bb="GNM-MBIM-1.0"
 
     ip addr flush dev mbim0 2>/dev/null || true
     # Apply fq_codel while mbim0 is DOWN (zero live dev_deactivate/fq_codel_reset race!)
@@ -183,7 +189,7 @@ setup_mbim_net() {
     # Already applied fq_codel while mbim0 was DOWN above; do not call tc replace live!
 
     stop_mbimd
-    "$MBIMD_BIN" "$MBIM_CLIENT" "$MBIM_GW" "$dns1" "$dns2" "$op" >> "$LOG_FILE" 2>&1 </dev/null &
+    "$MBIMD_BIN" "$MBIM_CLIENT" "$MBIM_GW" "$dns1" "$dns2" "$op" "$plmn" "$apn" "$bb" >> "$LOG_FILE" 2>&1 </dev/null &
     echo "$!" > "$MBIM_PID"
     printf '%s\n' "$up_if" > "$MBIM_UP_FILE"
     sleep 0.4
