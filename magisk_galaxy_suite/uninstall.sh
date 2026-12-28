@@ -1,4 +1,9 @@
 #!/system/bin/sh
+export PATH="/system/bin:/system/xbin:$PATH"
+IP_BIN="/system/bin/ip"
+[ -x "$IP_BIN" ] || IP_BIN="$(command -v ip 2>/dev/null)"
+IPT_BIN="/system/bin/iptables"
+[ -x "$IPT_BIN" ] || IPT_BIN="$(command -v iptables 2>/dev/null)"
 
 ui_print() {
     echo "$@"
@@ -113,7 +118,7 @@ restore_iptables() {
                 ;;
             route)
                 [ "$third" = "0" ] || continue
-                ip rule del pref "$first" to "$second" lookup main 2>/dev/null || true
+                "$IP_BIN" rule del pref "$first" to "$second" lookup main 2>/dev/null || true
                 ;;
         esac
     done < "$STATE_DIR/restore_iptables"
@@ -123,12 +128,12 @@ restore_iptables
 for marker in "$STATE_DIR"/owns_GNM_ADB_*; do
     [ -f "$marker" ] || continue
     chain=${marker##*/owns_}
-    while iptables -w 2 -D INPUT -j "$chain" 2>/dev/null; do :; done
+    while "$IPT_BIN" -w 2 -D INPUT -j "$chain" 2>/dev/null; do :; done
     for iface in eth0 eth1 swlan0 ap0 wlan0 wlan1 rndis0 usb0; do
-        while iptables -w 2 -D INPUT -i "$iface" -j "$chain" 2>/dev/null; do :; done
+        while "$IPT_BIN" -w 2 -D INPUT -i "$iface" -j "$chain" 2>/dev/null; do :; done
     done
-    iptables -w 2 -F "$chain" 2>/dev/null || true
-    iptables -w 2 -X "$chain" 2>/dev/null || true
+    "$IPT_BIN" -w 2 -F "$chain" 2>/dev/null || true
+    "$IPT_BIN" -w 2 -X "$chain" 2>/dev/null || true
     rm -f "$marker"
 done
 

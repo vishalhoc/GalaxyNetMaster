@@ -1,6 +1,11 @@
 #!/system/bin/sh
 
 MODDIR=${0%/system/bin/gnm_bridge_ctl.sh}
+export PATH="/system/bin:/system/xbin:$PATH"
+# Override BusyBox ash standalone ip/iptables applets with full Android binaries
+if [ -x /system/bin/ip ]; then ip() { /system/bin/ip "$@"; }; fi
+if [ -x /system/bin/iptables ]; then iptables() { /system/bin/iptables "$@"; }; fi
+if [ -x /system/bin/ip6tables ]; then ip6tables() { /system/bin/ip6tables "$@"; }; fi
 STATE_DIR=/data/adb/galaxy_suite_companion
 OWNER_FILE=$STATE_DIR/bridge_owner
 ACTIVE_FILE=$STATE_DIR/bridge_active

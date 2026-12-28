@@ -16,7 +16,10 @@ TC_BIN="/data/adb/modules/galaxy_suite_companion/system/bin/tc"
 [ -x "$TC_BIN" ] || TC_BIN="$(command -v tc 2>/dev/null)"
 IP_BIN="/system/bin/ip"
 [ -x "$IP_BIN" ] || IP_BIN="$(command -v ip 2>/dev/null)"
+IPT_BIN="/system/bin/iptables"
+[ -x "$IPT_BIN" ] || IPT_BIN="$(command -v iptables 2>/dev/null)"
 export PATH="/system/bin:/system/xbin:$PATH"
+SMS_JAR_SRC="/data/adb/modules/galaxy_suite_companion/system/bin/sms_send_ctl.jar"
 TETHER_HELPER_SRC="/data/adb/modules/galaxy_suite_companion/system/bin/tethering_iface_ctl.jar"
 TETHERING_CP="/apex/com.android.tethering/javalib/framework-tethering.jar:/apex/com.android.tethering/javalib/framework-connectivity.jar"
 LOG_FILE="/data/local/tmp/galaxy_suite_mbim.log"
@@ -112,9 +115,9 @@ stop_mbimd() {
 cleanup_mbim_net() {
     for table in filter nat mangle; do
         for chain in INPUT FORWARD POSTROUTING PREROUTING; do
-            iptables -w 2 -t "$table" -S "$chain" 2>/dev/null | grep "$TAG" | while read -r rule; do
+            "$IPT_BIN" -w 2 -t "$table" -S "$chain" 2>/dev/null | grep "$TAG" | while read -r rule; do
                 del_rule=$(printf '%s' "$rule" | sed 's/^-A /-D /')
-                eval "iptables -w 2 -t $table $del_rule" 2>/dev/null || true
+                eval "$IPT_BIN -w 2 -t $table $del_rule" 2>/dev/null || true
             done
         done
     done
@@ -146,15 +149,15 @@ ensure_mbim_rules() {
             "$IP_BIN" rule del priority 20981 2>/dev/null || true
             err=$("$IP_BIN" rule add priority 20981 from "$MBIM_SUBNET" lookup "$up_if" 2>&1) || log_mbim "WARN: ip rule 20981 add failed: $err"
         fi
-        iptables -w 2 -t nat -S POSTROUTING 2>/dev/null | grep -Fq "$TAG" || \
-            iptables -w 2 -t nat -I POSTROUTING 1 -s "$MBIM_SUBNET" -o "$up_if" -m comment --comment "$TAG" -j MASQUERADE 2>/dev/null || true
-        iptables -w 2 -S FORWARD 2>/dev/null | grep -Fq "i mbim0 -o $up_if" || \
-            iptables -w 2 -I FORWARD 1 -i mbim0 -o "$up_if" -m comment --comment "$TAG" -j ACCEPT 2>/dev/null || true
-        iptables -w 2 -S FORWARD 2>/dev/null | grep -Fq "i $up_if -o mbim0" || \
-            iptables -w 2 -I FORWARD 1 -i "$up_if" -o mbim0 -m state --state ESTABLISHED,RELATED -m comment --comment "$TAG" -j ACCEPT 2>/dev/null || true
+        "$IPT_BIN" -w 2 -t nat -S POSTROUTING 2>/dev/null | grep -Fq "$TAG" || \
+            "$IPT_BIN" -w 2 -t nat -I POSTROUTING 1 -s "$MBIM_SUBNET" -o "$up_if" -m comment --comment "$TAG" -j MASQUERADE 2>/dev/null || true
+        "$IPT_BIN" -w 2 -S FORWARD 2>/dev/null | grep -Fq "i mbim0 -o $up_if" || \
+            "$IPT_BIN" -w 2 -I FORWARD 1 -i mbim0 -o "$up_if" -m comment --comment "$TAG" -j ACCEPT 2>/dev/null || true
+        "$IPT_BIN" -w 2 -S FORWARD 2>/dev/null | grep -Fq "i $up_if -o mbim0" || \
+            "$IPT_BIN" -w 2 -I FORWARD 1 -i "$up_if" -o mbim0 -m state --state ESTABLISHED,RELATED -m comment --comment "$TAG" -j ACCEPT 2>/dev/null || true
     fi
-    iptables -w 2 -S INPUT 2>/dev/null | grep -Fq "i mbim0" || \
-        iptables -w 2 -I INPUT 1 -i mbim0 -m comment --comment "$TAG" -j ACCEPT 2>/dev/null || true
+    "$IPT_BIN" -w 2 -S INPUT 2>/dev/null | grep -Fq "i mbim0" || \
+        "$IPT_BIN" -w 2 -I INPUT 1 -i mbim0 -m comment --comment "$TAG" -j ACCEPT 2>/dev/null || true
 }
 
 untether_usb() {
@@ -177,8 +180,8 @@ tune_mbim_link() {
     for q in /sys/class/net/mbim0/queues/rx-*/rps_cpus /sys/class/net/mbim0/queues/tx-*/xps_cpus; do
         [ -w "$q" ] && echo 0 > "$q" 2>/dev/null || true
     done
-    # Enable adaptive zero-latency NTB TX aggregation (150us) on kernel v55+
-    [ -w "$MBIM_FUNC/agg_us" ] && echo 150 > "$MBIM_FUNC/agg_us" 2>/dev/null || true
+    # Enable adaptive zero-latency NTB TX aggregation (1000us: 309 Mbps raw USB, 1ms avg idle ping)
+    [ -w "$MBIM_FUNC/agg_us" ] && echo 1000 > "$MBIM_FUNC/agg_us" 2>/dev/null || true
     if [ -x "$TC_BIN" ]; then
         cur_q=$("$TC_BIN" qdisc show dev mbim0 2>/dev/null)
         case "$cur_q" in
@@ -216,14 +219,20 @@ setup_mbim_net() {
 
     cleanup_mbim_net
     if [ -d /sys/class/net/swlan0 ]; then
-        iptables -w 2 -I FORWARD 1 -i mbim0 -o swlan0 -m comment --comment "$TAG" -j ACCEPT 2>/dev/null || true
-        iptables -w 2 -I FORWARD 1 -i swlan0 -o mbim0 -m comment --comment "$TAG" -j ACCEPT 2>/dev/null || true
+        "$IPT_BIN" -w 2 -I FORWARD 1 -i mbim0 -o swlan0 -m comment --comment "$TAG" -j ACCEPT 2>/dev/null || true
+        "$IPT_BIN" -w 2 -I FORWARD 1 -i swlan0 -o mbim0 -m comment --comment "$TAG" -j ACCEPT 2>/dev/null || true
     fi
     # TTL normalization + TCPMSS clamping to prevent PMTUD fragmentation/stalls
-    iptables -w 2 -t mangle -I PREROUTING 1 -i mbim0 ! -d 224.0.0.0/4 -m comment --comment "$TAG" -j TTL --ttl-set 65 2>/dev/null || true
-    iptables -w 2 -t mangle -I FORWARD 1 -i mbim0 -p tcp --tcp-flags SYN,RST SYN -m comment --comment "$TAG" -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true
-    iptables -w 2 -t mangle -I FORWARD 1 -o mbim0 -p tcp --tcp-flags SYN,RST SYN -m comment --comment "$TAG" -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true
+    "$IPT_BIN" -w 2 -t mangle -I PREROUTING 1 -i mbim0 ! -d 224.0.0.0/4 -m comment --comment "$TAG" -j TTL --ttl-set 65 2>/dev/null || true
+    "$IPT_BIN" -w 2 -t mangle -I FORWARD 1 -i mbim0 -p tcp --tcp-flags SYN,RST SYN -m comment --comment "$TAG" -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true
+    "$IPT_BIN" -w 2 -t mangle -I FORWARD 1 -o mbim0 -p tcp --tcp-flags SYN,RST SYN -m comment --comment "$TAG" -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true
     ensure_mbim_rules "$up_if"
+
+    if [ -r "$SMS_JAR_SRC" ]; then
+        cp -f "$SMS_JAR_SRC" /data/local/tmp/gnm_sms_send_ctl.jar 2>/dev/null || true
+        chmod 0644 /data/local/tmp/gnm_sms_send_ctl.jar 2>/dev/null || true
+        chcon u:object_r:shell_data_file:s0 /data/local/tmp/gnm_sms_send_ctl.jar 2>/dev/null || true
+    fi
 
     # Already applied fq_codel while mbim0 was DOWN above; do not call tc replace live!
 
@@ -234,7 +243,7 @@ setup_mbim_net() {
     printf '%s\n' "$up_if" > "$MBIM_UP_FILE"
     sleep 0.4
     ensure_mbim_rules "$up_if"
-    log_mbim "MBIM optimized net+daemon ready: mbim0=$MBIM_GW/24 client=$MBIM_CLIENT up=$up_if dns=$dns1,$dns2 op='$op' qdisc=fq_codel(5ms/50ms/2048)"
+    log_mbim "MBIM optimized net+daemon ready: mbim0=$MBIM_GW/24 client=$MBIM_CLIENT up=$up_if dns=$dns1,$dns2 op='$op' qdisc=fq_codel(5ms/50ms/2048) agg_us=1000"
     return 0
 }
 
@@ -289,7 +298,7 @@ cmd_enable() {
 
     ext_ver=$(get_mbim_ext_ver)
     [ -w "$MBIM_FUNC/ext_version" ] && echo "$ext_ver" > "$MBIM_FUNC/ext_version" 2>/dev/null || true
-    [ -w "$MBIM_FUNC/agg_us" ] && echo 150 > "$MBIM_FUNC/agg_us" 2>/dev/null || true
+    [ -w "$MBIM_FUNC/agg_us" ] && echo 1000 > "$MBIM_FUNC/agg_us" 2>/dev/null || true
     ln_ok=0
     lw=0
     while [ "$lw" -lt 8 ]; do
@@ -337,7 +346,7 @@ cmd_enable() {
         [ "$keep_on_fail" = "1" ] || cmd_disable >/dev/null 2>&1 || true
         exit 9
     }
-    echo "OK|CDC-MBIM active on mbim0 ($MBIM_GW/24 → $MBIM_CLIENT) · fq_codel 3ms/30ms ecn · RPS=0 · TCPMSS · ADB=$(has_adb_link && echo 1 || echo 0)"
+    echo "OK|CDC-MBIM active on mbim0 ($MBIM_GW/24 → $MBIM_CLIENT) · fq_codel 5ms/50ms/2048 ecn · agg_us=1000 · RPS=0 · TCPMSS · ADB=$(has_adb_link && echo 1 || echo 0)"
 }
 
 cmd_reconcile() {

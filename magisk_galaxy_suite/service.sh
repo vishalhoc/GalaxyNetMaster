@@ -6,6 +6,11 @@
 # ============================================================
 
 MODDIR=${0%/*}
+export PATH="/system/bin:/system/xbin:$PATH"
+# Override BusyBox ash standalone ip/iptables applets with full Android binaries
+if [ -x /system/bin/ip ]; then ip() { /system/bin/ip "$@"; }; fi
+if [ -x /system/bin/iptables ]; then iptables() { /system/bin/iptables "$@"; }; fi
+if [ -x /system/bin/ip6tables ]; then ip6tables() { /system/bin/ip6tables "$@"; }; fi
 PKG=com.galaxynetmaster
 LOG=/data/local/tmp/galaxy_suite_companion.log
 REARM_ONLY=0

@@ -1,4 +1,7 @@
 #!/system/bin/sh
+export PATH="/system/bin:/system/xbin:$PATH"
+IP_BIN="/system/bin/ip"
+[ -x "$IP_BIN" ] || IP_BIN="$(command -v ip 2>/dev/null)"
 
 MODDIR=${0%/*}
 STATE_DIR=/data/adb/galaxy_suite_companion
@@ -133,7 +136,7 @@ apply_optimizer() {
                 echo c0 > "$queue/rps_cpus" 2>/dev/null
                 echo 4096 > "$queue/rps_flow_cnt" 2>/dev/null
             done
-            ip link set dev "$iface" txqueuelen 4096 2>/dev/null || ifconfig "$iface" txqueuelen 4096 2>/dev/null
+            "$IP_BIN" link set dev "$iface" txqueuelen 4096 2>/dev/null || ifconfig "$iface" txqueuelen 4096 2>/dev/null
         done
     fi
     if [ "$(get_setting irq_affinity)" = 1 ]; then

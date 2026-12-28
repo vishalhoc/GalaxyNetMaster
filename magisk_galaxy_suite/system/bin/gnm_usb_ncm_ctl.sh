@@ -20,6 +20,11 @@ HELPER_SRC="/data/adb/modules/galaxy_suite_companion/system/bin/tethering_iface_
 TETHERING_CP="/apex/com.android.tethering/javalib/framework-tethering.jar:/apex/com.android.tethering/javalib/framework-connectivity.jar"
 TC_BIN="/data/adb/modules/galaxy_suite_companion/system/bin/tc"
 [ -x "$TC_BIN" ] || TC_BIN="$(command -v tc 2>/dev/null)"
+IP_BIN="/system/bin/ip"
+[ -x "$IP_BIN" ] || IP_BIN="$(command -v ip 2>/dev/null)"
+IPT_BIN="/system/bin/iptables"
+[ -x "$IPT_BIN" ] || IPT_BIN="$(command -v iptables 2>/dev/null)"
+export PATH="/system/bin:/system/xbin:$PATH"
 
 GADGET="/config/usb_gadget/g1"
 NCM_FUNC="$GADGET/functions/ncm.gs0"
@@ -106,8 +111,8 @@ ensure_eth0_name() {
     cur="$1"
     [ "$cur" = "eth0" ] && { echo "eth0"; return 0; }
     if [ -n "$cur" ] && [ -d "/sys/class/net/$cur" ] && [ ! -d "/sys/class/net/eth0" ]; then
-        ip link set dev "$cur" down 2>/dev/null || true
-        if ip link set dev "$cur" name eth0 2>/dev/null; then
+        "$IP_BIN" link set dev "$cur" down 2>/dev/null || true
+        if "$IP_BIN" link set dev "$cur" name eth0 2>/dev/null; then
             log_ncm "Renamed NCM interface $cur -> eth0 for native Android Tethering"
             echo "eth0"
             return 0
@@ -119,15 +124,15 @@ ensure_eth0_name() {
 
 get_upstream_iface() {
     for d in $(ls /sys/class/net 2>/dev/null | grep -E '^(rmnet|ccmni)[0-9]+$' | sort); do
-        if ip -4 addr show dev "$d" 2>/dev/null | grep -q 'inet '; then
-            if ip route show table "$d" 2>/dev/null | grep -q '^default '; then
+        if "$IP_BIN" -4 addr show dev "$d" 2>/dev/null | grep -q 'inet '; then
+            if "$IP_BIN" route show table "$d" 2>/dev/null | grep -q '^default '; then
                 echo "$d"
                 return 0
             fi
         fi
     done
     for d in $(ls /sys/class/net 2>/dev/null | grep -E '^(rmnet|ccmni)[0-9]+$' | sort); do
-        if ip -4 addr show dev "$d" 2>/dev/null | grep -q 'inet '; then
+        if "$IP_BIN" -4 addr show dev "$d" 2>/dev/null | grep -q 'inet '; then
             echo "$d"
             return 0
         fi
@@ -185,22 +190,22 @@ cleanup_legacy_ncm_net() {
     rm -f "$OLD_UDHCPD_CONF" "$OLD_LEASE_FILE"
     for table in filter nat mangle; do
         for chain in INPUT FORWARD POSTROUTING PREROUTING; do
-            iptables -w 2 -t "$table" -S "$chain" 2>/dev/null | grep "$TAG" | while read -r rule; do
+            "$IPT_BIN" -w 2 -t "$table" -S "$chain" 2>/dev/null | grep "$TAG" | while read -r rule; do
                 del_rule=$(printf '%s' "$rule" | sed 's/^-A /-D /')
-                eval "iptables -w 2 -t $table $del_rule" 2>/dev/null || true
+                eval "$IPT_BIN -w 2 -t $table $del_rule" 2>/dev/null || true
             done
         done
     done
-    ip rule del priority 20990 2>/dev/null || true
-    ip rule del priority 10990 2>/dev/null || true
-    ip rule del priority 10991 2>/dev/null || true
+    "$IP_BIN" rule del priority 20990 2>/dev/null || true
+    "$IP_BIN" rule del priority 10990 2>/dev/null || true
+    "$IP_BIN" rule del priority 10991 2>/dev/null || true
 }
 
 tune_ncm_link() {
     ncm_if="$1"
     [ -d "/sys/class/net/$ncm_if" ] || return 1
     # Never flush IP addresses — Android Tethering owns DHCP/IP/NAT/BPF offload!
-    ip link set dev "$ncm_if" txqueuelen 2000 2>/dev/null || true
+    "$IP_BIN" link set dev "$ncm_if" txqueuelen 2000 2>/dev/null || true
     for q in /sys/class/net/"$ncm_if"/queues/rx-*/rps_cpus; do
         [ -w "$q" ] && echo 0 > "$q" 2>/dev/null || true
     done
@@ -223,7 +228,7 @@ ensure_native_tether() {
 
     # Ask Android's native Tethering service to own the interface.
     # If Android reports TetheredState yet the interface lost its IPv4, cycle untether -> tether cleanly.
-    cur_ip=$(ip -4 addr show dev "$ncm_if" 2>/dev/null | awk '/inet /{print $2}' | head -n 1)
+    cur_ip=$("$IP_BIN" -4 addr show dev "$ncm_if" 2>/dev/null | awk '/inet /{print $2}' | head -n 1)
     if is_android_tethered "$ncm_if" && [ -z "$cur_ip" ]; then
         tether_ctl untether "$ncm_if" >/dev/null 2>&1 || true
         sleep 1
@@ -237,7 +242,7 @@ ensure_native_tether() {
     w=0
     ip_addr=""
     while [ "$w" -lt 16 ]; do
-        ip_addr=$(ip -4 addr show dev "$ncm_if" 2>/dev/null | awk '/inet /{print $2}' | head -n 1)
+        ip_addr=$("$IP_BIN" -4 addr show dev "$ncm_if" 2>/dev/null | awk '/inet /{print $2}' | head -n 1)
         if is_android_tethered "$ncm_if" && [ -n "$ip_addr" ]; then
             break
         fi
@@ -358,7 +363,7 @@ cmd_enable() {
         if [ -n "$ncm_if" ]; then
             ncm_if=$(ensure_eth0_name "$ncm_if")
             if ensure_native_tether "$ncm_if"; then
-                ip_addr=$(ip -4 addr show dev "$ncm_if" 2>/dev/null | awk '/inet /{print $2}' | head -n 1)
+                ip_addr=$("$IP_BIN" -4 addr show dev "$ncm_if" 2>/dev/null | awk '/inet /{print $2}' | head -n 1)
                 up_if=$(get_upstream_iface)
                 isp_dns=$(get_isp_ipv4_dns "$up_if")
                 adb_ok=0
@@ -455,7 +460,7 @@ cmd_enable() {
         exit 8
     fi
 
-    ip_addr=$(ip -4 addr show dev "$ncm_if" 2>/dev/null | awk '/inet /{print $2}' | head -n 1)
+    ip_addr=$("$IP_BIN" -4 addr show dev "$ncm_if" 2>/dev/null | awk '/inet /{print $2}' | head -n 1)
     up_if=$(get_upstream_iface)
     isp_dns=$(get_isp_ipv4_dns "$up_if")
     adb_ok=0
@@ -485,7 +490,7 @@ cmd_reconcile() {
     [ -n "$ncm_if" ] || return 0
     ncm_if=$(ensure_eth0_name "$ncm_if")
     # Remove legacy custom udhcpd / GNM_NCM rules if an older version left them behind
-    if [ -f "$OLD_PID_FILE" ] || iptables -w 2 -t nat -S POSTROUTING 2>/dev/null | grep -q "$TAG"; then
+    if [ -f "$OLD_PID_FILE" ] || "$IPT_BIN" -w 2 -t nat -S POSTROUTING 2>/dev/null | grep -q "$TAG"; then
         log_ncm "Migrating $ncm_if off legacy udhcpd/GNM_NCM to native Android Tethering"
         cleanup_legacy_ncm_net
         tether_ctl untether "$ncm_if" >/dev/null 2>&1 || true
@@ -493,7 +498,7 @@ cmd_reconcile() {
         ensure_native_tether "$ncm_if" >/dev/null 2>&1 || true
         return 0
     fi
-    cur_ip=$(ip -4 addr show dev "$ncm_if" 2>/dev/null | awk '/inet /{print $2}' | head -n 1)
+    cur_ip=$("$IP_BIN" -4 addr show dev "$ncm_if" 2>/dev/null | awk '/inet /{print $2}' | head -n 1)
     if [ -z "$cur_ip" ] || ! is_android_tethered "$ncm_if"; then
         log_ncm "Reconciling native NCM tether on $ncm_if (ip=$cur_ip)"
         ensure_native_tether "$ncm_if" >/dev/null 2>&1 || true
@@ -534,7 +539,7 @@ cmd_status() {
     fi
     ip_addr=""
     oper="down"
-    [ -n "$iface" ] && ip_addr=$(ip -4 addr show dev "$iface" 2>/dev/null | awk '/inet /{print $2}' | head -n 1)
+    [ -n "$iface" ] && ip_addr=$("$IP_BIN" -4 addr show dev "$iface" 2>/dev/null | awk '/inet /{print $2}' | head -n 1)
     [ -n "$iface" ] && oper=$(cat "/sys/class/net/$iface/operstate" 2>/dev/null || echo down)
     adb_on=0
     has_adb_link && pidof adbd >/dev/null 2>&1 && adb_on=1
@@ -548,9 +553,9 @@ cmd_status() {
     fi
     up_if=$(get_upstream_iface)
     nat_on=0
-    if iptables -w 2 -t nat -S tetherctrl_nat_POSTROUTING 2>/dev/null | grep -q 'MASQUERADE'; then
+    if "$IPT_BIN" -w 2 -t nat -S tetherctrl_nat_POSTROUTING 2>/dev/null | grep -q 'MASQUERADE'; then
         nat_on=1
-    elif iptables -w 2 -t nat -S POSTROUTING 2>/dev/null | grep -qE 'MASQUERADE|tetherctrl_nat_POSTROUTING'; then
+    elif "$IPT_BIN" -w 2 -t nat -S POSTROUTING 2>/dev/null | grep -qE 'MASQUERADE|tetherctrl_nat_POSTROUTING'; then
         nat_on=1
     fi
     dns_now=""

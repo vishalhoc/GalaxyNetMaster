@@ -155,8 +155,8 @@ static uint32_t g_nr_rsrp_code = 127; /* unknown until parsed */
 static uint32_t g_nr_snr_code = 128;
 static uint32_t g_has_nr = 0;
 static uint32_t g_active_dc = DC_LTE;
-static uint64_t g_dl_bps = 400000000ULL;
-static uint64_t g_ul_bps = 150000000ULL;
+static uint64_t g_dl_bps = 480000000ULL;
+static uint64_t g_ul_bps = 480000000ULL;
 static time_t g_last_refresh = 0;
 static uint32_t g_pin_log_cnt = 0;
 
@@ -318,8 +318,8 @@ static void refresh_live_state(void) {
 		}
 	}
 	if (g_has_nr) {
-		if (g_dl_bps < 400000000ULL) g_dl_bps = 400000000ULL;
-		if (g_ul_bps < 150000000ULL) g_ul_bps = 150000000ULL;
+		if (g_dl_bps < 480000000ULL) g_dl_bps = 480000000ULL;
+		if (g_ul_bps < 480000000ULL) g_ul_bps = 480000000ULL;
 	}
 	if (prev_dc != g_active_dc || prev_nr != g_has_nr || prev_dl != g_dl_bps) {
 		fprintf(stderr, "gnm_mbimd: radio dc=0x%x nr=%u rssi=%u ul=%llu dl=%llu bps\n",
@@ -1119,6 +1119,185 @@ static uint32_t encode_sms_deliver_pdu(const struct gnm_sms_entry *e, uint8_t *p
 	return pos;
 }
 
+static const char *g_gsm7_basic[128] = {
+	"@","\xC2\xA3","$","\xC2\xA5","\xC3\xA8","\xC3\xA9","\xC3\xB9","\xC3\xAC",
+	"\xC3\xB2","\xC3\x87","\n","\xC3\x98","\xC3\xB8","\r","\xC3\x85","\xC3\xA5",
+	"\xCE\x94","_","\xCE\xA6","\xCE\x93","\xCE\x9B","\xCE\xA9","\xCE\xA0","\xCE\xA8",
+	"\xCE\xA3","\xCE\x98","\xCE\x9E"," ","\xC3\x86","\xC3\xA6","\xC3\x9F","\xC3\x89",
+	" ","!","\"","#","\xC2\xA4","%","&","'","(",")","*","+",",","-",".","/",
+	"0","1","2","3","4","5","6","7","8","9",":",";","<","=",">","?",
+	"\xC2\xA1","A","B","C","D","E","F","G","H","I","J","K","L","M","N","O",
+	"P","Q","R","S","T","U","V","W","X","Y","Z","\xC3\x84","\xC3\x96","\xC3\x91","\xC3\x9C","\xC2\xA7",
+	"\xC2\xBF","a","b","c","d","e","f","g","h","i","j","k","l","m","n","o",
+	"p","q","r","s","t","u","v","w","x","y","z","\xC3\xA4","\xC3\xB6","\xC3\xB1","\xC3\xBC","\xC3\xA0"
+};
+
+static uint32_t append_utf8_cp(char *out, uint32_t pos, uint32_t max_len, uint32_t cp) {
+	if (cp < 0x80) {
+		if (pos + 1 < max_len) out[pos++] = (char)cp;
+	} else if (cp < 0x800) {
+		if (pos + 2 < max_len) {
+			out[pos++] = (char)(0xC0 | (cp >> 6));
+			out[pos++] = (char)(0x80 | (cp & 0x3F));
+		}
+	} else if (cp < 0x10000) {
+		if (pos + 3 < max_len) {
+			out[pos++] = (char)(0xE0 | (cp >> 12));
+			out[pos++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+			out[pos++] = (char)(0x80 | (cp & 0x3F));
+		}
+	}
+	return pos;
+}
+
+static int decode_sms_submit_pdu(const uint8_t *pdu, uint32_t pdu_len,
+                                 char *dest_out, size_t dest_sz,
+                                 char *body_out, size_t body_sz,
+                                 uint32_t *mr_out) {
+	if (pdu_len < 7 || !dest_out || !body_out || !mr_out) return -1;
+	dest_out[0] = '\0';
+	body_out[0] = '\0';
+	*mr_out = 0;
+
+	uint32_t pos = 0;
+	uint8_t sca_len = pdu[pos++];
+	if (pos + sca_len >= pdu_len) return -2;
+	pos += sca_len;
+
+	if (pos + 4 > pdu_len) return -3;
+	uint8_t fo = pdu[pos++];
+	if ((fo & 0x03U) != 0x01U) return -4; /* Not SMS-SUBMIT */
+	int udhi = (fo & 0x40U) ? 1 : 0;
+	uint8_t vpf = (fo >> 3) & 0x03U;
+
+	*mr_out = pdu[pos++];
+
+	uint8_t da_digits = pdu[pos++];
+	if (pos >= pdu_len) return -5;
+	uint8_t da_toa = pdu[pos++];
+	uint32_t da_bytes = (da_digits + 1U) / 2U;
+	if (pos + da_bytes > pdu_len) return -6;
+
+	size_t dp = 0;
+	if ((da_toa & 0x70U) == 0x10U && dp + 1 < dest_sz)
+		dest_out[dp++] = '+';
+	for (uint32_t i = 0; i < da_digits && dp + 1 < dest_sz; i++) {
+		uint8_t b = pdu[pos + (i / 2)];
+		uint8_t nib = (i & 1U) ? ((b >> 4) & 0x0FU) : (b & 0x0FU);
+		if (nib == 0x0FU) break;
+		if (nib > 9) return -7;
+		dest_out[dp++] = (char)('0' + nib);
+	}
+	dest_out[dp] = '\0';
+	pos += da_bytes;
+	if (dp == 0) return -8;
+
+	if (pos + 2 > pdu_len) return -9;
+	pos++; /* TP-PID */
+	uint8_t dcs = pdu[pos++];
+
+	uint32_t vp_len = (vpf == 2U) ? 1U : (vpf == 1U || vpf == 3U) ? 7U : 0U;
+	if (pos + vp_len + 1 > pdu_len) return -10;
+	pos += vp_len;
+
+	uint8_t udl = pdu[pos++];
+	uint32_t bp = 0;
+	if ((dcs & 0x0CU) == 0x08U) {
+		/* UCS-2 (UTF-16BE) */
+		uint32_t rem = pdu_len - pos;
+		uint32_t ulen = (udl < rem) ? udl : rem;
+		uint32_t off = 0;
+		if (udhi && ulen > 0) {
+			uint32_t udhl = pdu[pos];
+			off = (1U + udhl <= ulen) ? (1U + udhl) : ulen;
+		}
+		for (uint32_t i = off; i + 1 < ulen; i += 2) {
+			uint32_t cp = ((uint32_t)pdu[pos + i] << 8) | pdu[pos + i + 1];
+			bp = append_utf8_cp(body_out, bp, (uint32_t)body_sz, cp);
+		}
+	} else if ((dcs & 0x0CU) == 0x04U) {
+		/* 8-bit data */
+		uint32_t rem = pdu_len - pos;
+		uint32_t ulen = (udl < rem) ? udl : rem;
+		uint32_t off = 0;
+		if (udhi && ulen > 0) {
+			uint32_t udhl = pdu[pos];
+			off = (1U + udhl <= ulen) ? (1U + udhl) : ulen;
+		}
+		for (uint32_t i = off; i < ulen && bp + 1 < body_sz; i++)
+			body_out[bp++] = (char)pdu[pos + i];
+	} else {
+		/* GSM 7-bit packed */
+		uint32_t skip_septets = 0;
+		if (udhi && pos < pdu_len) {
+			uint32_t udhl_bytes = 1U + pdu[pos];
+			skip_septets = (udhl_bytes * 8U + 6U) / 7U;
+		}
+		int esc = 0;
+		for (uint32_t s = skip_septets; s < udl; s++) {
+			uint32_t bit = s * 7U;
+			uint32_t byte_idx = pos + (bit >> 3);
+			uint32_t bit_off = bit & 7U;
+			if (byte_idx >= pdu_len) break;
+			uint16_t w = pdu[byte_idx];
+			if (byte_idx + 1 < pdu_len) w |= (uint16_t)pdu[byte_idx + 1] << 8;
+			uint8_t ch = (uint8_t)((w >> bit_off) & 0x7FU);
+			if (esc) {
+				esc = 0;
+				const char *e = (ch == 0x0A) ? "\f" : (ch == 0x14) ? "^" :
+				                (ch == 0x28) ? "{" : (ch == 0x29) ? "}" :
+				                (ch == 0x2F) ? "\\" : (ch == 0x3C) ? "[" :
+				                (ch == 0x3D) ? "~" : (ch == 0x3E) ? "]" :
+				                (ch == 0x40) ? "|" : (ch == 0x65) ? "\xE2\x82\xAC" : " ";
+				size_t el = strlen(e);
+				if (bp + el < body_sz) { memcpy(body_out + bp, e, el); bp += (uint32_t)el; }
+			} else if (ch == 0x1B) {
+				esc = 1;
+			} else {
+				const char *g = g_gsm7_basic[ch];
+				size_t gl = strlen(g);
+				if (bp + gl < body_sz) { memcpy(body_out + bp, g, gl); bp += (uint32_t)gl; }
+			}
+		}
+	}
+	body_out[bp] = '\0';
+	return (bp > 0) ? 0 : -11;
+}
+
+static int run_android_sms_send(const char *dest, const char *body) {
+	static const char hex_chars[] = "0123456789abcdef";
+	char body_hex[1024];
+	size_t blen = strlen(body);
+	if (blen == 0 || blen * 2 >= sizeof(body_hex)) return -1;
+	for (size_t i = 0; i < blen; i++) {
+		unsigned char c = (unsigned char)body[i];
+		body_hex[i * 2] = hex_chars[c >> 4];
+		body_hex[i * 2 + 1] = hex_chars[c & 0x0F];
+	}
+	body_hex[blen * 2] = '\0';
+
+	/* Stage helper jar if needed so su 1001/1000 can always read it */
+	const char *jar = "/data/local/tmp/gnm_sms_send_ctl.jar";
+	if (access(jar, R_OK) != 0) {
+		int ignored = system("cp -f /data/adb/modules/galaxy_suite_companion/system/bin/sms_send_ctl.jar /data/local/tmp/gnm_sms_send_ctl.jar 2>/dev/null && chmod 0644 /data/local/tmp/gnm_sms_send_ctl.jar && chcon u:object_r:shell_data_file:s0 /data/local/tmp/gnm_sms_send_ctl.jar 2>/dev/null");
+		(void)ignored;
+	}
+
+	char cmd[1536];
+	snprintf(cmd, sizeof(cmd),
+		"su 1001 -c \"CLASSPATH=%s app_process /system/bin SmsSendControl send 0 '%s' '%s'\" >> /data/local/tmp/galaxy_suite_mbim.log 2>&1",
+		jar, dest, body_hex);
+	int rc = system(cmd);
+	if (rc == 0) return 0;
+
+	fprintf(stderr, "gnm_mbimd: SMS send su 1001 rc=%d, retrying su 1000\n", rc);
+	snprintf(cmd, sizeof(cmd),
+		"su 1000 -c \"CLASSPATH=%s app_process /system/bin SmsSendControl send 0 '%s' '%s'\" >> /data/local/tmp/galaxy_suite_mbim.log 2>&1",
+		jar, dest, body_hex);
+	rc = system(cmd);
+	return (rc == 0) ? 0 : rc;
+}
+
 static void handle_sms(int fd, uint32_t tid, uint32_t cid, uint32_t cmd_type,
                        const uint8_t *in, uint32_t in_len) {
 	uint8_t info[3584];
@@ -1195,11 +1374,53 @@ static void handle_sms(int fd, uint32_t tid, uint32_t cid, uint32_t cmd_type,
 		}
 		break;
 	}
-	case CID_SMS_SEND:
+	case CID_SMS_SEND: {
 		(void)cmd_type;
-		fprintf(stderr, "gnm_mbimd: SMS send requested len=%u (read-only inbox bridge)\n", in_len);
-		send_cmd_done(fd, tid, UUID_SMS, cid, MBIM_STATUS_NO_DEVICE_SUPPORT, NULL, 0);
+		if (in_len < 12) {
+			fprintf(stderr, "gnm_mbimd: SMS send short len=%u\n", in_len);
+			send_cmd_done(fd, tid, UUID_SMS, cid, 1U /* MBIM_STATUS_FAILURE */, NULL, 0);
+			break;
+		}
+		uint32_t fmt = get32(in + 0);
+		uint32_t off = get32(in + 4);
+		uint32_t sz  = get32(in + 8);
+		if (fmt != 0 || off + sz > in_len || sz < 8) {
+			fprintf(stderr, "gnm_mbimd: SMS send bad req fmt=%u off=%u sz=%u in_len=%u\n",
+				fmt, off, sz, in_len);
+			send_cmd_done(fd, tid, UUID_SMS, cid, MBIM_STATUS_NO_DEVICE_SUPPORT, NULL, 0);
+			break;
+		}
+		const uint8_t *pdu = in + off;
+		uint32_t pdu_len = sz;
+		/* Unwrap nested MBIM_SMS_SEND_PDU (PduDataOffset + PduDataLength) if present */
+		if (sz >= 12) {
+			uint32_t ioff = get32(pdu + 0);
+			uint32_t ilen = get32(pdu + 4);
+			if (ioff >= 8 && ilen >= 7 && ioff + ilen <= sz) {
+				pdu = pdu + ioff;
+				pdu_len = ilen;
+			}
+		}
+		char dest[32];
+		char body[480];
+		uint32_t mr = 0;
+		int drc = decode_sms_submit_pdu(pdu, pdu_len, dest, sizeof(dest), body, sizeof(body), &mr);
+		if (drc != 0) {
+			fprintf(stderr, "gnm_mbimd: SMS submit decode failed rc=%d pdu_len=%u\n", drc, pdu_len);
+			send_cmd_done(fd, tid, UUID_SMS, cid, 1U, NULL, 0);
+			break;
+		}
+		fprintf(stderr, "gnm_mbimd: SMS send dest=%s mr=%u chars=%zu\n", dest, mr, strlen(body));
+		int src = run_android_sms_send(dest, body);
+		if (src == 0) {
+			put32(info + 0, mr);
+			send_cmd_done(fd, tid, UUID_SMS, cid, MBIM_STATUS_SUCCESS, info, 4);
+		} else {
+			fprintf(stderr, "gnm_mbimd: SMS send backend failed rc=%d\n", src);
+			send_cmd_done(fd, tid, UUID_SMS, cid, 1U, NULL, 0);
+		}
 		break;
+	}
 	case CID_SMS_DELETE:
 		send_cmd_done(fd, tid, UUID_SMS, cid, MBIM_STATUS_SUCCESS, NULL, 0);
 		break;
