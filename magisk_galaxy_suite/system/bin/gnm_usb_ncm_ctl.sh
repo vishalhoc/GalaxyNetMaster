@@ -379,6 +379,9 @@ cmd_enable() {
     fi
     pkill -x gnm_mbimd 2>/dev/null || true
     rm -f "$STATE_DIR/usb_mbim_mode" "$STATE_DIR/gnm_mbimd.pid" "$STATE_DIR/mbim_upstream" "$STATE_DIR/mbim_net_sig"
+    # Move sys.usb.config off rndis,adb BEFORE touching UDC/f1 so init (PID 549) never races!
+    setprop sys.usb.config gnm_ncm 2>/dev/null || true
+    sleep 0.2
     # Set NCM flag BEFORE binding UDC so service.sh never races with us
     printf '1\n' > "$FLAG_FILE"
 
@@ -419,6 +422,8 @@ cmd_enable() {
     done
     for f in "$CFG"/f[0-9]*; do
         [ -L "$f" ] || [ -e "$f" ] || continue
+        tgt=$(readlink "$f" 2>/dev/null | sed 's|.*/||')
+        [ "$tgt" = "ffs.adb" ] && continue
         rm "$f" 2>/dev/null || log_ncm "WARN: rm $f failed"
     done
 
@@ -434,7 +439,7 @@ cmd_enable() {
     echo 0x01 > "$GADGET/bDeviceProtocol" 2>/dev/null || true
     echo "ncm_adb" > "$CFG/strings/0x409/configuration" 2>/dev/null || true
 
-    rm -f "$CFG/f1" "$CFG/f2" 2>/dev/null || true
+    rm -f "$CFG/f1" 2>/dev/null || true
     ln_err=$(ln -s "$NCM_FUNC" "$CFG/f1" 2>&1) || {
         log_ncm "ERROR: failed linking ncm.gs0: $ln_err"
         restore_rndis_gadget "$keep_on_fail"

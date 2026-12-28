@@ -54,7 +54,12 @@
 #define CID_PROVISIONED_CONTEXTS   13U
 #define CID_IP_CONFIGURATION       15U
 #define CID_DEVICE_SERVICES        16U
-#define CID_NETWORK_IDLE_HINT      19U
+#define CID_SUBSCRIBE_LIST         19U
+#define CID_PACKET_STATISTICS      20U
+#define CID_NETWORK_IDLE_HINT      21U
+#define CID_EMERGENCY_MODE         22U
+#define CID_IP_PACKET_FILTERS      23U
+#define CID_MULTICARRIER_PROVIDERS 24U
 
 /* MBIM Basic Connect Extensions CIDs */
 #define MS_CID_PROVISIONED_CONTEXT_V2   1U
@@ -610,6 +615,44 @@ static void handle_basic_connect_ext(int fd, uint32_t tid, uint32_t cid,
 		}
 		break;
 	}
+	case MS_CID_NETWORK_BLACKLIST: {
+		/* MBIM_NETWORK_BLACKLIST_INFO: State(4: 0=NotActivated) + Empty ElementCount(4) */
+		put32(info + 0, 0);
+		put32(info + 4, 0);
+		send_cmd_done(fd, tid, UUID_BASIC_CONNECT_EXT, cid, MBIM_STATUS_SUCCESS, info, 8);
+		break;
+	}
+	case MS_CID_PCO: {
+		/* MBIM_PCO_VALUE: SessionId(4) + PcoDataType(4) + PcoDataOffset(4) + PcoDataSize(4) */
+		put32(info + 0, (in_len >= 4) ? get32(in) : 0);
+		put32(info + 4, 0);
+		put32(info + 8, 16);
+		put32(info + 12, 0);
+		send_cmd_done(fd, tid, UUID_BASIC_CONNECT_EXT, cid, MBIM_STATUS_SUCCESS, info, 16);
+		break;
+	}
+	case MS_CID_LOCATION_INFO_STATUS: {
+		/* MBIM_LOCATION_INFO (12 bytes): LAC(4), TAC(4), CellID(4); 0xFFFFFFFF = unknown */
+		uint32_t lac = 0xFFFFFFFFU, tac = 0xFFFFFFFFU, cid_val = 0xFFFFFFFFU;
+		char ltmp[192];
+		read_cmd_line("dumpsys telephony.registry 2>/dev/null | grep -m1 'CellIdentityLte:' | grep -oE 'mTac=[0-9]+|mCi=[0-9]+' | tr '\\n' ' '", ltmp, sizeof(ltmp));
+		if (ltmp[0]) {
+			char *p;
+			if ((p = strstr(ltmp, "mTac=")) != NULL) {
+				unsigned long v = strtoul(p + 5, NULL, 10);
+				if (v > 0 && v < 0xFFFFFFFFUL) tac = (uint32_t)v;
+			}
+			if ((p = strstr(ltmp, "mCi=")) != NULL) {
+				unsigned long v = strtoul(p + 4, NULL, 10);
+				if (v > 0 && v < 0xFFFFFFFFUL) cid_val = (uint32_t)v;
+			}
+		}
+		put32(info + 0, lac);
+		put32(info + 4, tac);
+		put32(info + 8, cid_val);
+		send_cmd_done(fd, tid, UUID_BASIC_CONNECT_EXT, cid, MBIM_STATUS_SUCCESS, info, 12);
+		break;
+	}
 	case MS_CID_WAKE_REASON: {
 		/* V3+: WakeType(4: 0=None) + SessionId(4) + WakeTlv(8: empty) = 16 */
 		send_cmd_done(fd, tid, UUID_BASIC_CONNECT_EXT, cid, MBIM_STATUS_SUCCESS, info, 16);
@@ -749,18 +792,24 @@ static void handle_basic_connect(int fd, uint32_t tid, uint32_t cid,
 	case CID_PACKET_SERVICE: {
 		put32(info + 0, 0);
 		put32(info + 4, 2); /* Attached */
-		put32(info + 8, g_active_dc);
+		/* Report primary highest class cleanly (5G_NSA when NR active so Windows 11 shows 5G) */
+		put32(info + 8, g_has_nr ? DC_5G_NSA : g_active_dc);
 		put32(info + 12, (uint32_t)(g_ul_bps & 0xFFFFFFFFULL));
 		put32(info + 16, (uint32_t)(g_ul_bps >> 32));
 		put32(info + 20, (uint32_t)(g_dl_bps & 0xFFFFFFFFULL));
 		put32(info + 24, (uint32_t)(g_dl_bps >> 32));
 		if (g_ext_ver >= 0x0300) {
-			/* MBIM_PACKET_SERVICE_INFO_V3: FrequencyRange(4) + CurrentDataSubClass(4) + Tai(offset/size or 0) */
-			put32(info + 28, g_has_nr ? 1U : 0U); /* FR1 sub-6 */
-			put32(info + 32, g_has_nr ? 0x00000001U : 0U); /* 5G EN-DC */
-			put32(info + 36, 0); /* CurrentTai = 0 */
-			put32(info + 40, 0);
-			send_cmd_done(fd, tid, UUID_BASIC_CONNECT, cid, MBIM_STATUS_SUCCESS, info, 44);
+			/* MBIM_PACKET_SERVICE_INFO_V3 (48 bytes):
+			 *  28..31 FrequencyRange (1 = FR1 sub-6)
+			 *  32..39 CurrentDataSubClass (UINT64: 0x01 = 5G EN-DC)
+			 *  40..47 CurrentTai (Offset=0, Size=0)
+			 */
+			put32(info + 28, g_has_nr ? 1U : 0U);
+			put32(info + 32, g_has_nr ? 0x00000001U : 0U);
+			put32(info + 36, 0U);
+			put32(info + 40, 0U);
+			put32(info + 44, 0U);
+			send_cmd_done(fd, tid, UUID_BASIC_CONNECT, cid, MBIM_STATUS_SUCCESS, info, 48);
 		} else if (g_ext_ver >= 0x0200) {
 			/* MBIM_PACKET_SERVICE_INFO_V2: FrequencyRange(4) */
 			put32(info + 28, g_has_nr ? 1U : 0U); /* FR1 sub-6 */
@@ -882,8 +931,63 @@ static void handle_basic_connect(int fd, uint32_t tid, uint32_t cid,
 		send_cmd_done(fd, tid, UUID_BASIC_CONNECT, cid, MBIM_STATUS_SUCCESS, info, c_off + rel);
 		break;
 	}
+	case CID_SUBSCRIBE_LIST: {
+		/* Echo host subscription list cleanly so Windows knows notifications are registered */
+		uint32_t n = (in_len <= sizeof(info)) ? in_len : (uint32_t)sizeof(info);
+		if (n > 0 && in) memcpy(info, in, n);
+		send_cmd_done(fd, tid, UUID_BASIC_CONNECT, cid, MBIM_STATUS_SUCCESS, info, (n >= 4) ? n : 4);
+		break;
+	}
+	case CID_PACKET_STATISTICS: {
+		/* MBIM_PACKET_STATISTICS_INFO (48 bytes): live counters from /sys/class/net/mbim0/statistics */
+		uint64_t rx_pkts = 0, tx_pkts = 0, rx_bytes = 0, tx_bytes = 0;
+		uint32_t rx_err = 0, tx_err = 0, rx_drop = 0, tx_drop = 0;
+		FILE *sf;
+		if ((sf = fopen("/sys/class/net/mbim0/statistics/rx_packets", "r"))) { if (fscanf(sf, "%llu", (unsigned long long *)&rx_pkts) != 1) rx_pkts = 0; fclose(sf); }
+		if ((sf = fopen("/sys/class/net/mbim0/statistics/tx_packets", "r"))) { if (fscanf(sf, "%llu", (unsigned long long *)&tx_pkts) != 1) tx_pkts = 0; fclose(sf); }
+		if ((sf = fopen("/sys/class/net/mbim0/statistics/rx_bytes", "r")))   { if (fscanf(sf, "%llu", (unsigned long long *)&rx_bytes) != 1) rx_bytes = 0; fclose(sf); }
+		if ((sf = fopen("/sys/class/net/mbim0/statistics/tx_bytes", "r")))   { if (fscanf(sf, "%llu", (unsigned long long *)&tx_bytes) != 1) tx_bytes = 0; fclose(sf); }
+		if ((sf = fopen("/sys/class/net/mbim0/statistics/rx_errors", "r")))  { if (fscanf(sf, "%u", &rx_err) != 1) rx_err = 0; fclose(sf); }
+		if ((sf = fopen("/sys/class/net/mbim0/statistics/tx_errors", "r")))  { if (fscanf(sf, "%u", &tx_err) != 1) tx_err = 0; fclose(sf); }
+		if ((sf = fopen("/sys/class/net/mbim0/statistics/rx_dropped", "r"))) { if (fscanf(sf, "%u", &rx_drop) != 1) rx_drop = 0; fclose(sf); }
+		if ((sf = fopen("/sys/class/net/mbim0/statistics/tx_dropped", "r"))) { if (fscanf(sf, "%u", &tx_drop) != 1) tx_drop = 0; fclose(sf); }
+		/* From Windows host perspective: In = phone TX (DL), Out = phone RX (UL) */
+		put32(info + 0, tx_drop);
+		put32(info + 4, tx_err);
+		put32(info + 8,  (uint32_t)(tx_bytes & 0xFFFFFFFFULL));
+		put32(info + 12, (uint32_t)(tx_bytes >> 32));
+		put32(info + 16, (uint32_t)(tx_pkts & 0xFFFFFFFFULL));
+		put32(info + 20, (uint32_t)(tx_pkts >> 32));
+		put32(info + 24, (uint32_t)(rx_bytes & 0xFFFFFFFFULL));
+		put32(info + 28, (uint32_t)(rx_bytes >> 32));
+		put32(info + 32, (uint32_t)(rx_pkts & 0xFFFFFFFFULL));
+		put32(info + 36, (uint32_t)(rx_pkts >> 32));
+		put32(info + 40, rx_err);
+		put32(info + 44, rx_drop);
+		send_cmd_done(fd, tid, UUID_BASIC_CONNECT, cid, MBIM_STATUS_SUCCESS, info, 48);
+		break;
+	}
 	case CID_NETWORK_IDLE_HINT: {
 		put32(info + 0, (in_len >= 4) ? get32(in) : 0);
+		send_cmd_done(fd, tid, UUID_BASIC_CONNECT, cid, MBIM_STATUS_SUCCESS, info, 4);
+		break;
+	}
+	case CID_EMERGENCY_MODE: {
+		/* MBIM_EMERGENCY_MODE_INFO: 0 = Off */
+		put32(info + 0, 0);
+		send_cmd_done(fd, tid, UUID_BASIC_CONNECT, cid, MBIM_STATUS_SUCCESS, info, 4);
+		break;
+	}
+	case CID_IP_PACKET_FILTERS: {
+		/* MBIM_IP_PACKET_FILTERS: SessionId(4) + PacketFiltersCount(4) = 8 */
+		put32(info + 0, (in_len >= 4) ? get32(in) : 0);
+		put32(info + 4, 0);
+		send_cmd_done(fd, tid, UUID_BASIC_CONNECT, cid, MBIM_STATUS_SUCCESS, info, 8);
+		break;
+	}
+	case CID_MULTICARRIER_PROVIDERS: {
+		/* MBIM_PROVIDERS: ElementCount(4) = 0 */
+		put32(info + 0, 0);
 		send_cmd_done(fd, tid, UUID_BASIC_CONNECT, cid, MBIM_STATUS_SUCCESS, info, 4);
 		break;
 	}
@@ -929,8 +1033,8 @@ static void handle_basic_connect(int fd, uint32_t tid, uint32_t cid,
 		break;
 	}
 	case CID_DEVICE_SERVICES: {
-		static const uint32_t bc_cids[]   = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16, 19 };
-		static const uint32_t ext_cids[]  = { 1, 3, 4, 5, 6, 7, 8, 15, 16, 17, 18 };
+		static const uint32_t bc_cids[]   = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16, 19, 20, 21, 22, 23, 24 };
+		static const uint32_t ext_cids[]  = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 15, 16, 17, 18 };
 		static const uint32_t sms_cids[]  = { 1, 2, 3, 4, 5 };
 		static const uint32_t ussd_cids[] = { 1 };
 		static const uint32_t uicc_cids[] = { 1, 7 };

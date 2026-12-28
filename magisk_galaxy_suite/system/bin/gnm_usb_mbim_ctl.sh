@@ -441,8 +441,10 @@ cmd_enable() {
     fi
 
     log_mbim "Enabling USB CDC-MBIM (dual-SIM/dual-stack optimized)"
-    # Claim mode BEFORE tearing down other protocols so service.sh never races with us
+    # Claim mode AND move sys.usb.config off rndis,adb BEFORE touching UDC/f1 so init (PID 549) never races!
     printf '1\n' > "$MBIM_FLAG"
+    setprop sys.usb.config gnm_mbim 2>/dev/null || true
+    sleep 0.2
     untether_other_usb
     stop_mbimd
     mkdir -p "$MBIM_FUNC" 2>/dev/null || { echo "ERROR|Failed to create $MBIM_FUNC."; exit 5; }
@@ -458,10 +460,12 @@ cmd_enable() {
     done
     for f in "$CFG"/f[0-9]*; do
         [ -L "$f" ] || [ -e "$f" ] || continue
+        tgt=$(readlink "$f" 2>/dev/null | sed 's|.*/||')
+        [ "$tgt" = "ffs.adb" ] && continue
         rm "$f" 2>/dev/null || true
     done
 
-    # Switch sys.usb.config off rndis,adb so init.mt6853.usb.rc never rewrites PID=0x6864 / rndis_adb
+    # Re-assert MBIM descriptors right before linking f1
     setprop sys.usb.config gnm_mbim 2>/dev/null || true
     [ -w "$GADGET/os_desc/use" ] && echo 0 > "$GADGET/os_desc/use" 2>/dev/null || true
     echo "$MBIM_VID" > "$GADGET/idVendor" 2>/dev/null || true
@@ -500,6 +504,14 @@ cmd_enable() {
         fi
     fi
 
+    # Wait briefly for ffs.adb readiness so adbd never unbinds the composite right after bind
+    fw=0
+    while [ "$fw" -lt 6 ]; do
+        [ "$(getprop sys.usb.ffs.ready 2>/dev/null)" = "1" ] && break
+        sleep 0.15
+        fw=$((fw + 1))
+    done
+
     # Retry UDC bind to avoid transient musb-hdrc teardown races
     bind_ok=0
     bw=0
@@ -521,8 +533,12 @@ cmd_enable() {
     echo "mbim_adb" > "$CFG/strings/0x409/configuration" 2>/dev/null || true
 
     i=0
-    while [ "$i" -lt 14 ]; do
+    while [ "$i" -lt 16 ]; do
         [ -d /sys/class/net/mbim0 ] && [ -c /dev/mbim_ctrl ] && break
+        # If adbd's ffs open triggered a composite_unbind right after bind, re-trigger UDC bind once
+        if [ "$i" -eq 4 ] || [ "$i" -eq 9 ]; then
+            echo "$UDC_NAME" > "$GADGET/UDC" 2>/dev/null || true
+        fi
         sleep 0.3
         i=$((i + 1))
     done
