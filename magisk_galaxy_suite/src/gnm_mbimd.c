@@ -20,6 +20,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -1190,6 +1191,51 @@ static struct gnm_sms_entry g_sms[GNM_MAX_SMS];
 static uint32_t g_sms_count = 0;
 static time_t g_sms_refresh = 0;
 static char g_smsc[32] = "";
+static uint32_t g_last_notified_sms_id = 0;
+static int g_last_sms_inited = 0;
+static uint64_t g_last_db_sig = 0;
+
+#define MBIM_LAST_SMS_FILE "/data/adb/galaxy_suite_companion/mbim_last_sms_id"
+
+static void load_last_sms_id(void) {
+	FILE *f = fopen(MBIM_LAST_SMS_FILE, "r");
+	if (f) {
+		unsigned long v = 0;
+		if (fscanf(f, "%lu", &v) == 1 && v > 0) {
+			g_last_notified_sms_id = (uint32_t)v;
+			g_last_sms_inited = 1;
+		}
+		fclose(f);
+	}
+}
+
+static void save_last_sms_id(uint32_t id) {
+	g_last_notified_sms_id = id;
+	g_last_sms_inited = 1;
+	FILE *f = fopen(MBIM_LAST_SMS_FILE, "w");
+	if (f) {
+		fprintf(f, "%u\n", id);
+		fclose(f);
+	}
+}
+
+static uint64_t compute_sms_db_sig(void) {
+	static const char *paths[] = {
+		"/data/user_de/0/com.android.providers.telephony/databases/mmssms.db",
+		"/data/user_de/0/com.android.providers.telephony/databases/mmssms.db-wal",
+		"/data/data/com.android.providers.telephony/databases/mmssms.db",
+		"/data/data/com.android.providers.telephony/databases/mmssms.db-wal",
+	};
+	uint64_t sig = 1469598103934665603ULL;
+	for (size_t i = 0; i < 4; i++) {
+		struct stat st;
+		if (stat(paths[i], &st) == 0) {
+			sig ^= (uint64_t)st.st_mtime; sig *= 1099511628211ULL;
+			sig ^= (uint64_t)st.st_size;  sig *= 1099511628211ULL;
+		}
+	}
+	return sig;
+}
 
 static const char *get_effective_smsc(void) {
 	if (g_smsc[0]) return g_smsc;
@@ -1198,9 +1244,9 @@ static const char *get_effective_smsc(void) {
 	return "+919810051914";         /* Airtel default SMSC */
 }
 
-static void refresh_sms_inbox(void) {
+static void refresh_sms_inbox_ex(int force) {
 	time_t now = time(NULL);
-	if (g_sms_refresh != 0 && (now - g_sms_refresh) < 5) return;
+	if (!force && g_sms_refresh != 0 && (now - g_sms_refresh) < 5) return;
 	g_sms_refresh = now;
 
 	FILE *fp = popen("content query --uri content://sms/inbox --projection _id:read:address:date:body --sort 'date DESC' 2>/dev/null", "r");
@@ -1248,6 +1294,72 @@ static void refresh_sms_inbox(void) {
 		}
 	}
 	pclose(fp);
+}
+
+static void refresh_sms_inbox(void) {
+	refresh_sms_inbox_ex(0);
+}
+
+static uint32_t encode_sms_deliver_pdu(const struct gnm_sms_entry *e, uint8_t *pdu, uint32_t max_len);
+
+static void push_sms_deliver_indicate(int fd, const struct gnm_sms_entry *e) {
+	uint8_t pdu[192];
+	uint32_t pdu_len = encode_sms_deliver_pdu(e, pdu, sizeof(pdu));
+	if (pdu_len == 0) return;
+
+	/* 1) Notify SMS_STORE_STATUS (NewMessage + MessageIndex) */
+	uint8_t st[8];
+	put32(st + 0, 0x02U); /* MBIM_SMS_FLAG_NEW_MESSAGE */
+	put32(st + 4, e->id);
+	send_indicate(fd, UUID_SMS, CID_SMS_STORE_STATUS, st, 8);
+
+	/* 2) Push unsolicited MBIM_CID_SMS_READ with the newly arrived SMS-DELIVER PDU */
+	uint8_t rd[256];
+	memset(rd, 0, sizeof(rd));
+	put32(rd + 0, 0);              /* Format = PDU */
+	put32(rd + 4, 1);              /* ElementCount = 1 */
+	put32(rd + 8, 16);             /* PduRef[0].Offset */
+	put32(rd + 12, 16 + pdu_len);  /* PduRef[0].Size */
+	put32(rd + 16, e->id);         /* MessageIndex */
+	put32(rd + 20, 0);             /* MessageStatus = New */
+	put32(rd + 24, 16);            /* PduDataOffset */
+	put32(rd + 28, pdu_len);       /* PduDataLength */
+	memcpy(rd + 32, pdu, pdu_len);
+	send_indicate(fd, UUID_SMS, CID_SMS_READ, rd, align4(32 + pdu_len));
+	fprintf(stderr, "gnm_mbimd: SMS PUSH NEW id=%u from=%s pdu_len=%u\n", e->id, e->addr, pdu_len);
+}
+
+static void poll_and_push_new_sms(int fd) {
+	if (!g_connected) return;
+	uint64_t sig = compute_sms_db_sig();
+	if (g_last_sms_inited && sig == g_last_db_sig) return;
+	g_last_db_sig = sig;
+
+	refresh_sms_inbox_ex(1);
+	if (g_sms_count == 0) return;
+
+	if (!g_last_sms_inited) {
+		/* First run: snapshot current inbox high-water mark so old SMS don't spam */
+		uint32_t max_id = 0;
+		for (uint32_t i = 0; i < g_sms_count; i++) {
+			if (g_sms[i].id > max_id) max_id = g_sms[i].id;
+		}
+		save_last_sms_id(max_id);
+		fprintf(stderr, "gnm_mbimd: SMS watcher initialized high-water id=%u\n", max_id);
+		return;
+	}
+
+	/* g_sms[] is sorted DESC (newest first); push new messages oldest-first */
+	uint32_t max_pushed = g_last_notified_sms_id;
+	for (int i = (int)g_sms_count - 1; i >= 0; i--) {
+		if (g_sms[i].id > g_last_notified_sms_id) {
+			push_sms_deliver_indicate(fd, &g_sms[i]);
+			if (g_sms[i].id > max_pushed) max_pushed = g_sms[i].id;
+		}
+	}
+	if (max_pushed > g_last_notified_sms_id) {
+		save_last_sms_id(max_pushed);
+	}
 }
 
 static uint8_t bcd_swap(int v) {
@@ -1760,15 +1872,24 @@ int main(int argc, char **argv) {
 	}
 	fprintf(stderr, "gnm_mbimd: listening on %s (op=%s plmn=%s apn=%s bb=%s max_ext=0x%04x)\n",
 		MBIM_DEV, g_operator, g_plmn, g_apn, g_baseband, g_max_ext_ver);
+	load_last_sms_id();
 
 	uint8_t buf[MBIM_MAX_MSG];
 	char us[40];
+	time_t last_sms_check = 0;
 	while (!g_stop) {
 		struct pollfd pfd = { .fd = fd, .events = POLLIN };
 		int pr = poll(&pfd, 1, 500);
 		if (pr < 0) {
 			if (errno == EINTR) continue;
 			break;
+		}
+		{
+			time_t now = time(NULL);
+			if (g_connected && now != last_sms_check) {
+				last_sms_check = now;
+				poll_and_push_new_sms(fd);
+			}
 		}
 		if (pr == 0 || !(pfd.revents & POLLIN)) continue;
 
