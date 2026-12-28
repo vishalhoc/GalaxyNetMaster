@@ -393,6 +393,10 @@ cmd_enable() {
 
 cmd_reconcile() {
     [ "$(cat "$FLAG_FILE" 2>/dev/null)" = "1" ] || return 0
+    # Never hijack USB while CD-ROM / USB boot-media or USB DAC owns the gadget!
+    if [ -e /data/local/tmp/galaxy_net_master_usb_boot_media.state ] || [ -e /data/adb/galaxy_net_master_usb_dac.state ]; then
+        return 0
+    fi
     if [ -f "$LOCK_FILE" ]; then
         lpid=$(cat "$LOCK_FILE" 2>/dev/null | tr -dc '0-9')
         [ -n "$lpid" ] && kill -0 "$lpid" 2>/dev/null && return 0

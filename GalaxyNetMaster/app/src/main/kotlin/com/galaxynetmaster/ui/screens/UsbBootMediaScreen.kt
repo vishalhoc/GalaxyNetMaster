@@ -1,6 +1,7 @@
 package com.galaxynetmaster.ui.screens
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -13,17 +14,22 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Album
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -35,14 +41,18 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.galaxynetmaster.UsbBootImageItem
 import com.galaxynetmaster.UsbBootMediaManager
 import com.galaxynetmaster.UsbBootMediaSnapshot
 import com.galaxynetmaster.ui.components.FeedbackCard
+import com.galaxynetmaster.ui.components.StatusPill
 import com.galaxynetmaster.ui.theme.AccentCyan
 import com.galaxynetmaster.ui.theme.DarkCard
 import com.galaxynetmaster.ui.theme.DarkCardBorder
+import com.galaxynetmaster.ui.theme.DarkPanel
 import com.galaxynetmaster.ui.theme.Success
 import com.galaxynetmaster.ui.theme.TextPrimary
 import com.galaxynetmaster.ui.theme.TextSecondary
@@ -56,7 +66,10 @@ import kotlinx.coroutines.withContext
 fun UsbBootMediaScreen() {
     val scope = rememberCoroutineScope()
     var snapshot by remember { mutableStateOf<UsbBootMediaSnapshot?>(null) }
+    var images by remember { mutableStateOf<List<UsbBootImageItem>>(emptyList()) }
     var isoPath by remember { mutableStateOf("") }
+    var mediaMode by remember { mutableStateOf("cdrom") }
+    var noAdbBiosMode by remember { mutableStateOf(false) }
     var loading by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf("") }
@@ -68,8 +81,18 @@ fun UsbBootMediaScreen() {
             loading = true
             try {
                 val latest = withContext(Dispatchers.IO) { UsbBootMediaManager.getSnapshot() }
+                val found = withContext(Dispatchers.IO) { UsbBootMediaManager.listImages() }
                 snapshot = latest
-                if (isoPath.isBlank() && latest.sessionImagePath.isNotBlank()) isoPath = latest.sessionImagePath
+                images = found
+                if (isoPath.isBlank()) {
+                    isoPath = latest.sessionImagePath.ifBlank {
+                        latest.persistImagePath.ifBlank {
+                            found.firstOrNull { it.isBootableIso }?.path
+                                ?: found.firstOrNull()?.path
+                                ?: ""
+                        }
+                    }
+                }
             } catch (error: Exception) {
                 message = "Could not read USB boot-media status: ${error.message ?: "unknown error"}"
             } finally {
@@ -82,12 +105,14 @@ fun UsbBootMediaScreen() {
         showStartConfirmation = false
         scope.launch {
             busy = true
-            message = withContext(Dispatchers.IO) { UsbBootMediaManager.start(isoPath) }
-            delay(3_000)
+            message = withContext(Dispatchers.IO) {
+                UsbBootMediaManager.start(isoPath, mode = mediaMode, noAdb = noAdbBiosMode)
+            }
+            delay(2_000)
             try {
                 snapshot = withContext(Dispatchers.IO) { UsbBootMediaManager.getSnapshot() }
             } catch (_: Exception) {
-                message += " If USB ADB disconnected, reconnect it or refresh after the new USB mode appears."
+                message += " If USB ADB disconnected, keep the cable attached and check the PC boot menu."
             }
             busy = false
         }
@@ -98,11 +123,11 @@ fun UsbBootMediaScreen() {
         scope.launch {
             busy = true
             message = withContext(Dispatchers.IO) { UsbBootMediaManager.stop() }
-            delay(3_000)
+            delay(2_500)
             try {
                 snapshot = withContext(Dispatchers.IO) { UsbBootMediaManager.getSnapshot() }
             } catch (_: Exception) {
-                message += " USB ADB may still be reconnecting; refresh status once it returns."
+                message += " USB ADB may still be reconnecting; refresh once it returns."
             }
             busy = false
         }
@@ -120,8 +145,8 @@ fun UsbBootMediaScreen() {
             verticalAlignment = Alignment.CenterVertically
         ) {
             Column(Modifier.weight(1f)) {
-                Text("Boot a PC from phone storage", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = TextPrimary)
-                Text("Present a bootable ISO as a USB CD-ROM", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+                Text("USB Boot Media (CD-ROM / Flash)", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = TextPrimary)
+                Text("Direct configfs mass_storage.usb0 · boot Windows 11/10 & Linux ISOs", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
             }
             IconButton(onClick = ::refresh, enabled = !loading && !busy) {
                 if (loading) CircularProgressIndicator(strokeWidth = 2.dp, color = AccentCyan)
@@ -139,34 +164,32 @@ fun UsbBootMediaScreen() {
                 border = BorderStroke(1.dp, DarkCardBorder)
             ) {
                 Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Live USB and kernel status", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = AccentCyan)
-                    StatusLine("Device", "${current.model} · ${current.device}", current.supportedDevice)
-                    StatusLine("Mass-storage gadget", if (current.bootMediaCompiled) "Kernel support built" else "Not confirmed", current.bootMediaCompiled)
-                    StatusLine("Samsung BICR mode", if (current.vendorBicrAvailable) "Available in vendor init" else "Unavailable", current.vendorBicrAvailable)
-                    StatusLine("USB configfs", if (current.configFsEnabled) "Enabled" else "Disabled / unknown", current.configFsEnabled)
-                    StatusLine("Current USB mode", "${current.usbConfig} · ${current.usbState}", current.usbState != "Unknown")
-                    StatusLine("Free loop device", current.freeLoopDevice.ifBlank { "None reported" }, current.freeLoopDevice.isNotBlank())
-                    StatusLine("loop0 backing", current.loop0BackingFile.ifBlank { "Not reported" }, current.loop0BackingFile.isBlank())
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text("Live USB & kernel status", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = AccentCyan)
+                        StatusPill(
+                            label = if (current.active) "MOUNTED" else "STANDBY",
+                            active = current.active,
+                            activeColor = Success
+                        )
+                    }
+                    StatusLine("Device & Kernel", "${current.model} · ${current.device} · ${current.kernelRelease}", current.supportedDevice)
+                    StatusLine("Mass-storage gadget", if (current.bootMediaCompiled) "CONFIG_USB_F_MASS_STORAGE=y + CONFIGFS=y" else "Not confirmed", current.bootMediaCompiled)
+                    StatusLine("Active USB functions", "${current.f1.ifBlank { "none" }}${if (current.f2.isNotBlank()) " + ${current.f2}" else ""} (${current.usbConfig})", current.configFsEnabled)
+                    StatusLine("Free storage / loop", "${current.freeGb.ifBlank { "?" }} GB free · ${current.freeLoopDevice.ifBlank { "none" }} (loop0 untouched)", current.freeLoopDevice.isNotBlank())
                     if (current.sessionImagePath.isNotBlank()) {
+                        HorizontalDivider(color = DarkCardBorder)
                         StatusLine(
-                            "Managed boot ISO",
-                            if (current.active) current.sessionImagePath else "Session needs restore: ${current.sessionImagePath}",
+                            "Mounted image",
+                            "${current.sessionImagePath} (${current.sessionMode.uppercase()}${if (current.sessionNoAdb) ", BIOS-only" else ", +ADB"}, RO=${current.lunReadOnly == true})",
                             current.active
                         )
-                        StatusLine("Session loop", current.sessionLoopDevice, current.active)
-                        if (current.sessionPreviousConfig.isNotBlank()) {
-                            Text("Restore target: ${current.sessionPreviousConfig}", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
-                        }
+                        StatusLine(
+                            "Restore target",
+                            if (current.sessionPreviousNcm) "CDC-NCM + ADB" else current.sessionPreviousConfig.ifBlank { "rndis,adb" },
+                            true
+                        )
                     }
                 }
-            }
-
-            if (current.loop0BackingFile.isNotBlank()) {
-                FeedbackCard(message = "loop0 is already owned by ${current.loop0BackingFile}. The app leaves it untouched and uses a separate loop. Samsung's BICR init briefly binds loop0 before the app unbinds USB and switches the LUN; the PC may see a short extra reconnect before the selected ISO appears.")
-            }
-
-            if (!current.supportedDevice || !current.bootMediaCompiled || !current.vendorBicrAvailable || !current.configFsEnabled) {
-                FeedbackCard(message = "Boot-media controls stay disabled until this device, kernel, configfs, and Samsung BICR firmware support all verify.")
             }
         } ?: if (loading) {
             CircularProgressIndicator(color = AccentCyan)
@@ -174,6 +197,52 @@ fun UsbBootMediaScreen() {
             Text("USB status is not available yet. Refresh to retry.", color = TextSecondary)
         }
 
+        // Detected ISO/IMG selector
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            color = DarkCard,
+            shape = RoundedCornerShape(14.dp),
+            border = BorderStroke(1.dp, DarkCardBorder)
+        ) {
+            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Images on phone (/storage/emulated/0/ISOs & Download)", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = AccentCyan)
+                if (images.isEmpty()) {
+                    Text(
+                        "No .iso or .img files found yet. Copy your official Windows 11 x64 ISO into /storage/emulated/0/ISOs/ and tap Refresh.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary
+                    )
+                } else {
+                    images.forEach { item ->
+                        val selected = isoPath == item.path
+                        Surface(
+                            modifier = Modifier.fillMaxWidth().clickable { isoPath = item.path },
+                            color = if (selected) AccentCyan.copy(alpha = 0.14f) else DarkPanel,
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, if (selected) AccentCyan else DarkCardBorder)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(10.dp),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(Icons.Filled.Album, contentDescription = null, tint = if (selected) AccentCyan else TextSecondary)
+                                Column(Modifier.weight(1f)) {
+                                    Text(item.fileName, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Bold, color = TextPrimary)
+                                    Text(
+                                        "${item.sizeLabel} · ${when (item.bootType) { "ISO_BOOT" -> "Bootable ISO (El Torito ✓)"; "DISK_BOOT" -> "Bootable Disk Image (MBR/GPT ✓)"; "ISO_DATA" -> "Data ISO (not bootable)"; else -> "Unverified image" }}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (item.isBootableIso || item.isBootableDisk) Success else Warning
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Mount options & actions
         Surface(
             modifier = Modifier.fillMaxWidth(),
             color = DarkCard,
@@ -181,29 +250,82 @@ fun UsbBootMediaScreen() {
             border = BorderStroke(1.dp, DarkCardBorder)
         ) {
             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("Boot ISO", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = AccentCyan)
-                Text("Enter an ISO path stored on the phone, for example /storage/emulated/0/Download/Windows.iso. The file is not copied; it is attached read-only.", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+                Text("Mount settings", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = AccentCyan)
                 OutlinedTextField(
                     value = isoPath,
                     onValueChange = { isoPath = it },
                     modifier = Modifier.fillMaxWidth(),
-                    label = { Text("Absolute ISO path") },
-                    placeholder = { Text("/storage/emulated/0/Download/Windows.iso") },
+                    label = { Text("Absolute ISO / IMG path") },
+                    placeholder = { Text("/storage/emulated/0/ISOs/Windows11_x64.iso") },
                     singleLine = true,
                     enabled = !busy
                 )
-                Text("Before switching, the app checks the ISO-9660 descriptor and El Torito boot record. This verifies optical boot structure, not that every PC firmware or secure-boot policy will accept the image.", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf("cdrom" to "CD-ROM (UEFI ISO)", "disk" to "USB Disk (IMG)").forEach { (id, label) ->
+                        FilterChip(
+                            selected = mediaMode == id,
+                            onClick = { mediaMode = id },
+                            label = { Text(label, style = MaterialTheme.typography.labelSmall) },
+                            modifier = Modifier.weight(1f),
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = AccentCyan.copy(alpha = 0.2f),
+                                selectedLabelColor = AccentCyan
+                            )
+                        )
+                    }
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("BIOS-only mode (no ADB)", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold, color = TextPrimary)
+                        Text("Best compatibility for picky UEFI/BIOS boot menus. Wireless ADB (port 5555) stays active.", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+                    }
+                    Switch(
+                        checked = noAdbBiosMode,
+                        onCheckedChange = { noAdbBiosMode = it },
+                        colors = SwitchDefaults.colors(checkedTrackColor = AccentCyan.copy(alpha = 0.4f), checkedThumbColor = AccentCyan)
+                    )
+                }
+                snapshot?.let { current ->
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Emergency auto-mount on boot", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold, color = TextPrimary)
+                            Text(
+                                if (current.persistEnabled) "Active: ${current.persistImagePath}" else "Off — manual mount only",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TextSecondary
+                            )
+                        }
+                        Switch(
+                            checked = current.persistEnabled,
+                            enabled = !busy && (current.persistEnabled || isoPath.isNotBlank()),
+                            onCheckedChange = { enable ->
+                                scope.launch {
+                                    busy = true
+                                    message = withContext(Dispatchers.IO) {
+                                        UsbBootMediaManager.setPersist(enable, isoPath, mediaMode, noAdbBiosMode)
+                                    }
+                                    refresh()
+                                    busy = false
+                                }
+                            },
+                            colors = SwitchDefaults.colors(checkedTrackColor = Success.copy(alpha = 0.4f), checkedThumbColor = Success)
+                        )
+                    }
+                }
+                Text("Uses raw /data/media/0/ backing (bypasses Android FUSE for full read speed) and leaves loop0 untouched.", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+
                 Button(
                     onClick = { showStartConfirmation = true },
                     modifier = Modifier.fillMaxWidth(),
                     enabled = !busy && snapshot?.let {
-                        it.supportedDevice && it.bootMediaCompiled && it.vendorBicrAvailable &&
-                            it.configFsEnabled && !it.active && it.sessionLoopDevice.isBlank() &&
+                        it.supportedDevice && it.bootMediaCompiled && it.configFsEnabled &&
+                            !it.active && it.sessionLoopDevice.isBlank() &&
                             it.freeLoopDevice.startsWith("/dev/block/loop") && isoPath.isNotBlank()
                     } == true
                 ) {
-                    Text(if (busy) "USB transition in progress…" else "Present ISO as USB boot CD-ROM")
+                    Text(if (busy) "USB transition in progress…" else if (mediaMode == "cdrom") "Mount ISO as Bootable CD-ROM" else "Mount Image as USB Flash Drive")
                 }
+
                 if (snapshot?.sessionLoopDevice?.isNotBlank() == true) {
                     Button(
                         onClick = { showStopConfirmation = true },
@@ -223,11 +345,13 @@ fun UsbBootMediaScreen() {
             shape = RoundedCornerShape(14.dp),
             border = BorderStroke(1.dp, DarkCardBorder)
         ) {
-            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
-                Text("What to expect", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = AccentCyan)
-                Text("Switching from USB tethering or MTP temporarily disconnects that USB function and may interrupt USB ADB. Keep the cable attached; the PC can enumerate the phone again as a CD-ROM plus ADB.", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
-                Text("Stop/Restore returns to the USB mode that was active before the switch. The ISO is exposed read-only; the app does not write to it. This boots the connected PC from the phone—the phone itself is not booting Windows.", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
-                Text("A PC must support USB optical boot and have USB boot selected. Secure Boot acceptance depends on the ISO’s signed bootloader and the PC’s policy.", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("Acer Nitro AN515-56 Emergency Install Guide", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = AccentCyan)
+                Text("1. Plug phone into a rear/side USB port (keep screen unlocked or enable auto-mount on boot).", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+                Text("2. Power on laptop and tap F12 repeatedly for the UEFI Boot Menu (enable F12 Boot Menu in BIOS F2 if hidden).", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+                Text("3. Select 'UEFI: GNM USB Boot CD-ROM 1.00'.", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+                Text("4. If Windows Setup says 'No drives found', your laptop uses Intel RST VMD (Controller 9A0B): click 'Load driver' and browse to the backed-up Intel_VMD_Driver folder, OR disable VMD Controller in BIOS (F2 → Main → Ctrl+S).", style = MaterialTheme.typography.bodySmall, color = Warning)
+                Text("Official Windows 11 ISO: https://www.microsoft.com/software-download/windows11", style = MaterialTheme.typography.labelSmall, fontFamily = FontFamily.Monospace, color = AccentCyan)
             }
         }
         Spacer(Modifier.height(4.dp))
@@ -237,9 +361,9 @@ fun UsbBootMediaScreen() {
         AlertDialog(
             onDismissRequest = { showStartConfirmation = false },
             title = { Text("Switch USB to boot media?") },
-            text = { Text("This disconnects USB tethering/MTP and can interrupt USB ADB. The ISO will be exported read-only as a CD-ROM. The app records the current USB mode for Stop/Restore. Continue only while the PC is ready for the USB reconnect.") },
+            text = { Text("This temporarily disconnects USB tethering/MTP (and USB ADB if BIOS-only mode is checked). Stop/Restore will return to your previous USB mode (including CDC-NCM).") },
             confirmButton = {
-                TextButton(onClick = ::startBootMedia) { Text("Switch USB", color = Warning) }
+                TextButton(onClick = ::startBootMedia) { Text("Mount now", color = Warning) }
             },
             dismissButton = {
                 TextButton(onClick = { showStartConfirmation = false }) { Text("Cancel") }
@@ -251,7 +375,7 @@ fun UsbBootMediaScreen() {
         AlertDialog(
             onDismissRequest = { showStopConfirmation = false },
             title = { Text("Stop USB boot media?") },
-            text = { Text("The phone will unbind the virtual CD-ROM, detach only the loop device it created, and restore the previous USB mode.") },
+            text = { Text("Unmounts the virtual drive, detaches only its loop device, and restores your previous USB mode.") },
             confirmButton = {
                 TextButton(onClick = ::stopBootMedia) { Text("Stop and restore") }
             },

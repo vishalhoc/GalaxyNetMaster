@@ -1154,7 +1154,7 @@ fix_usbeth() {
         echo "Renamed $dev -> $target" >> "$LOG"
     done
 }
-[ "$(cat "$ETH_STATE/usb_ncm_mode" 2>/dev/null)" = "1" ] || fix_usbeth
+[ -e /data/local/tmp/galaxy_net_master_usb_boot_media.state ] || [ "$(cat "$ETH_STATE/usb_ncm_mode" 2>/dev/null)" = "1" ] || fix_usbeth
 
 setup_eth0_tether() {
     if [ -f "$ETH_STATE/bridge_owner" ] || [ -f "$ETH_STATE/bridge_active" ]; then
@@ -1540,7 +1540,7 @@ reconcile_cdrx_keepawake() {
     echo $! > "$pid_file"
 }
 
-[ "$(cat "$ETH_STATE/usb_ncm_mode" 2>/dev/null)" = "1" ] || setup_eth0_tether
+[ -e /data/local/tmp/galaxy_net_master_usb_boot_media.state ] || [ "$(cat "$ETH_STATE/usb_ncm_mode" 2>/dev/null)" = "1" ] || setup_eth0_tether
 
 if [ -x "$MODDIR/startup_scripts.sh" ]; then
     sh "$MODDIR/startup_scripts.sh" apply >> "$LOG" 2>&1
@@ -1624,8 +1624,8 @@ fi
         if [ -x "$NCM_CTL" ] && [ "$(cat "$ETH_STATE/usb_ncm_mode" 2>/dev/null)" = "1" ]; then
             sh "$NCM_CTL" reconcile >> "$LOG" 2>&1
         fi
-        [ "$(cat "$ETH_STATE/usb_ncm_mode" 2>/dev/null)" = "1" ] || fix_usbeth
-        [ "$(cat "$ETH_STATE/usb_ncm_mode" 2>/dev/null)" = "1" ] || setup_eth0_tether
+        [ -e /data/local/tmp/galaxy_net_master_usb_boot_media.state ] || [ "$(cat "$ETH_STATE/usb_ncm_mode" 2>/dev/null)" = "1" ] || fix_usbeth
+        [ -e /data/local/tmp/galaxy_net_master_usb_boot_media.state ] || [ "$(cat "$ETH_STATE/usb_ncm_mode" 2>/dev/null)" = "1" ] || setup_eth0_tether
         apply_saved_network_overrides
 reconcile_cdrx_keepawake
         setup_adb_network
@@ -1642,6 +1642,12 @@ echo "$!:$GUARDIAN_BOOTID" > "$GUARDIAN_PIDFILE"
 
 # ── 16. Auto-Enable USB Tethering on Boot (One-Shot) ─────────────────────────
 auto_usb_tether_boot() {
+    if [ -r "$ETH_STATE/usb_cdrom_boot_persist" ] && [ -x "$MODDIR/system/bin/gnm_usb_cdrom_ctl.sh" ]; then
+        sleep 4
+        echo "Auto-USB-CDROM: mounting persisted boot ISO" >> "$LOG"
+        sh "$MODDIR/system/bin/gnm_usb_cdrom_ctl.sh" boot >> "$LOG" 2>&1 || true
+        return 0
+    fi
     [ "$(cat "$ETH_STATE/auto_usb_tether" 2>/dev/null)" = "1" ] || return 0
     if [ -e /data/adb/galaxy_net_master_usb_dac.state ] || [ -e /data/local/tmp/galaxy_net_master_usb_boot_media.state ]; then
         echo "Auto-USB-tether skipped: USB DAC or boot-media session active" >> "$LOG"
