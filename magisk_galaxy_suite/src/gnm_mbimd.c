@@ -1155,49 +1155,73 @@ static void handle_uicc_low_level(int fd, uint32_t tid, uint32_t cid) {
 
 struct gnm_sms_entry {
 	uint32_t id;
+	uint8_t is_read;
 	char addr[40];
-	char body[160];
+	char body[320];
 	uint64_t date_ms;
 };
 
-#define GNM_MAX_SMS 8
+#define GNM_MAX_SMS 12
 static struct gnm_sms_entry g_sms[GNM_MAX_SMS];
 static uint32_t g_sms_count = 0;
 static time_t g_sms_refresh = 0;
+static char g_smsc[32] = "";
+
+static const char *get_effective_smsc(void) {
+	if (g_smsc[0]) return g_smsc;
+	if (strncmp(g_plmn, "4058", 4) == 0 || strncmp(g_plmn, "4059", 4) == 0)
+		return "+917011000005"; /* Jio default SMSC */
+	return "+919810051914";         /* Airtel default SMSC */
+}
 
 static void refresh_sms_inbox(void) {
 	time_t now = time(NULL);
-	if (now - g_sms_refresh < 10) return;
+	if (g_sms_refresh != 0 && (now - g_sms_refresh) < 5) return;
 	g_sms_refresh = now;
 
-	FILE *fp = popen("content query --uri content://sms/inbox --projection _id:address:date:body --sort 'date DESC' 2>/dev/null", "r");
+	FILE *fp = popen("content query --uri content://sms/inbox --projection _id:read:address:date:body --sort 'date DESC' 2>/dev/null", "r");
 	if (!fp) return;
 	g_sms_count = 0;
+	struct gnm_sms_entry *cur = NULL;
 	char line[512];
-	while (fgets(line, sizeof(line), fp) && g_sms_count < GNM_MAX_SMS) {
-		if (strncmp(line, "Row:", 4) != 0) continue;
-		char *pid = strstr(line, "_id=");
-		char *pa  = strstr(line, "address=");
-		char *pd  = strstr(line, "date=");
-		char *pb  = strstr(line, "body=");
-		if (!pid || !pa || !pd || !pb) continue;
-		struct gnm_sms_entry *e = &g_sms[g_sms_count];
-		memset(e, 0, sizeof(*e));
-		e->id = (uint32_t)strtoul(pid + 4, NULL, 10);
-		e->date_ms = strtoull(pd + 5, NULL, 10);
-		const char *as = pa + 8;
-		size_t al = 0;
-		while (as[al] && as[al] != ',' && al < sizeof(e->addr) - 1) {
-			e->addr[al] = as[al];
-			al++;
+	while (fgets(line, sizeof(line), fp)) {
+		if (strncmp(line, "Row:", 4) == 0) {
+			if (g_sms_count >= GNM_MAX_SMS) { cur = NULL; break; }
+			char *pid = strstr(line, "_id=");
+			char *pr  = strstr(line, "read=");
+			char *pa  = strstr(line, "address=");
+			char *pd  = strstr(line, "date=");
+			char *pb  = strstr(line, "body=");
+			if (!pid || !pa || !pd || !pb) { cur = NULL; continue; }
+			struct gnm_sms_entry *e = &g_sms[g_sms_count];
+			memset(e, 0, sizeof(*e));
+			e->id = (uint32_t)strtoul(pid + 4, NULL, 10);
+			e->is_read = pr ? (uint8_t)(atoi(pr + 5) ? 1 : 0) : 1;
+			e->date_ms = strtoull(pd + 5, NULL, 10);
+			const char *as = pa + 8;
+			const char *aend = strstr(as, ", date=");
+			size_t al = aend ? (size_t)(aend - as) : strcspn(as, ",\r\n");
+			if (al >= sizeof(e->addr)) al = sizeof(e->addr) - 1;
+			memcpy(e->addr, as, al);
+			e->addr[al] = '\0';
+			const char *bs = pb + 5;
+			size_t bl = strcspn(bs, "\r\n");
+			if (bl >= sizeof(e->body)) bl = sizeof(e->body) - 1;
+			memcpy(e->body, bs, bl);
+			e->body[bl] = '\0';
+			cur = e;
+			g_sms_count++;
+		} else if (cur) {
+			/* Append continuation line of multi-line SMS body (e.g., OTPs) */
+			size_t have = strlen(cur->body);
+			size_t add = strcspn(line, "\r\n");
+			if (have + 1 < sizeof(cur->body)) {
+				cur->body[have++] = '\n';
+				if (have + add >= sizeof(cur->body)) add = sizeof(cur->body) - 1 - have;
+				memcpy(cur->body + have, line, add);
+				cur->body[have + add] = '\0';
+			}
 		}
-		const char *bs = pb + 5;
-		size_t bl = 0;
-		while (bs[bl] && bs[bl] != '\n' && bs[bl] != '\r' && bl < sizeof(e->body) - 1) {
-			e->body[bl] = bs[bl];
-			bl++;
-		}
-		g_sms_count++;
 	}
 	pclose(fp);
 }
@@ -1436,6 +1460,11 @@ static int decode_sms_submit_pdu(const uint8_t *pdu, uint32_t pdu_len,
 static int run_android_sms_send(const char *dest, const char *body) {
 	static const char hex_chars[] = "0123456789abcdef";
 	char body_hex[1024];
+	if (!dest || !dest[0]) return -1;
+	for (size_t i = 0; dest[i]; i++) {
+		char c = dest[i];
+		if (!((c >= '0' && c <= '9') || (i == 0 && c == '+'))) return -2;
+	}
 	size_t blen = strlen(body);
 	if (blen == 0 || blen * 2 >= sizeof(body_hex)) return -1;
 	for (size_t i = 0; i < blen; i++) {
@@ -1469,27 +1498,52 @@ static int run_android_sms_send(const char *dest, const char *body) {
 
 static void handle_sms(int fd, uint32_t tid, uint32_t cid, uint32_t cmd_type,
                        const uint8_t *in, uint32_t in_len) {
-	uint8_t info[3584];
+	uint8_t info[3840];
 	memset(info, 0, sizeof(info));
 	refresh_sms_inbox();
 
 	switch (cid) {
-	case CID_SMS_CONFIGURATION:
-		/* SmsStorageState(1=Initialized), Format(0=PDU), MaxMessages(100), CdmaShortMessageSize(160), ScAddress */
+	case CID_SMS_CONFIGURATION: {
+		if (cmd_type == 1 && in_len >= 12) {
+			uint32_t sc_off = get32(in + 4);
+			uint32_t sc_sz  = get32(in + 8);
+			if (sc_off + sc_sz <= in_len && sc_sz >= 2 && sc_sz <= 60) {
+				size_t k = 0;
+				for (uint32_t i = 0; i + 1 < sc_sz && k < sizeof(g_smsc) - 1; i += 2) {
+					char ch = (char)in[sc_off + i];
+					if (in[sc_off + i + 1] == 0 && ((ch >= '0' && ch <= '9') || ch == '+'))
+						g_smsc[k++] = ch;
+				}
+				g_smsc[k] = '\0';
+				fprintf(stderr, "gnm_mbimd: SMS SET ScAddress='%s'\n", g_smsc);
+			}
+		}
+		/* MBIM_SMS_CONFIGURATION_INFO: SmsStorageState(1=Initialized), Format(0=PDU),
+		 * MaxMessages(100), CdmaShortMessageSize(160), ScAddress(offset=16,size=20) */
+		uint32_t cur = 24;
 		put32(info + 0, 1);
 		put32(info + 4, 0);
 		put32(info + 8, 100);
 		put32(info + 12, 160);
-		put32(info + 16, 0);
-		put32(info + 20, 0);
-		send_cmd_done(fd, tid, UUID_SMS, cid, MBIM_STATUS_SUCCESS, info, 24);
+		write_pair(info, 16, &cur, get_effective_smsc());
+		send_cmd_done(fd, tid, UUID_SMS, cid, MBIM_STATUS_SUCCESS, info, cur);
 		break;
-	case CID_SMS_STORE_STATUS:
-		/* Flag(4: 0x02=NewMessage if non-empty), MessageIndex(4: latest) */
-		put32(info + 0, (g_sms_count > 0) ? 0x02U : 0x00U);
-		put32(info + 4, (g_sms_count > 0) ? g_sms[0].id : 0U);
+	}
+	case CID_SMS_STORE_STATUS: {
+		/* Flag(4: 0x02=NewMessage if unread exists, 0x00=None), MessageIndex(4: latest unread id) */
+		uint32_t has_new = 0, new_id = 0;
+		for (uint32_t i = 0; i < g_sms_count; i++) {
+			if (!g_sms[i].is_read) {
+				has_new = 0x02U;
+				new_id = g_sms[i].id;
+				break;
+			}
+		}
+		put32(info + 0, has_new);
+		put32(info + 4, new_id);
 		send_cmd_done(fd, tid, UUID_SMS, cid, MBIM_STATUS_SUCCESS, info, 8);
 		break;
+	}
 	case CID_SMS_READ: {
 		/* Request: Format(4), Flag(4: 0=All, 1=Index, 2=New, 3=Old, 4=Sent, 5=Draft), MessageIndex(4) */
 		uint32_t flag = (in_len >= 8) ? get32(in + 4) : 0;
@@ -1499,11 +1553,13 @@ static void handle_sms(int fd, uint32_t tid, uint32_t cid, uint32_t cmd_type,
 			send_cmd_done(fd, tid, UUID_SMS, cid, MBIM_STATUS_SUCCESS, info, 8);
 			break;
 		}
-		/* Build up to 8 MBIM_SMS_PDU_RECORD entries */
+		/* Build up to GNM_MAX_SMS MBIM_SMS_PDU_RECORD entries */
 		uint32_t recs_start = 8 + GNM_MAX_SMS * 8;
 		uint32_t cur = recs_start;
 		for (uint32_t i = 0; i < g_sms_count && cnt < GNM_MAX_SMS; i++) {
 			if (flag == 1 && req_idx != 0 && g_sms[i].id != req_idx) continue;
+			if (flag == 2 && g_sms[i].is_read) continue;
+			if (flag == 3 && !g_sms[i].is_read) continue;
 			uint8_t pdu[192];
 			uint32_t pdu_len = encode_sms_deliver_pdu(&g_sms[i], pdu, sizeof(pdu));
 			if (pdu_len == 0) continue;
@@ -1514,7 +1570,7 @@ static void handle_sms(int fd, uint32_t tid, uint32_t cid, uint32_t cmd_type,
 			put32(info + 8 + cnt * 8 + 4, 16 + pdu_len);
 			/* MBIM_SMS_PDU_RECORD: MessageIndex(4), MessageStatus(4: 1=Old/0=New), PduDataOffset(4), PduDataLength(4) */
 			put32(info + cur + 0, g_sms[i].id);
-			put32(info + cur + 4, (i == 0) ? 0U : 1U);
+			put32(info + cur + 4, g_sms[i].is_read ? 1U : 0U);
 			put32(info + cur + 8, 16);
 			put32(info + cur + 12, pdu_len);
 			memcpy(info + cur + 16, pdu, pdu_len);
@@ -1590,9 +1646,21 @@ static void handle_sms(int fd, uint32_t tid, uint32_t cid, uint32_t cmd_type,
 		}
 		break;
 	}
-	case CID_SMS_DELETE:
+	case CID_SMS_DELETE: {
+		uint32_t dflag = (in_len >= 4) ? get32(in + 0) : 0;
+		uint32_t didx  = (in_len >= 8) ? get32(in + 4) : 0;
+		if (dflag == 1 && didx > 0) {
+			char dcmd[160];
+			snprintf(dcmd, sizeof(dcmd),
+				"content delete --uri content://sms/inbox --where '_id=%u' >/dev/null 2>&1", didx);
+			int ignored = system(dcmd);
+			(void)ignored;
+			fprintf(stderr, "gnm_mbimd: SMS DELETE id=%u\n", didx);
+			g_sms_refresh = 0;
+		}
 		send_cmd_done(fd, tid, UUID_SMS, cid, MBIM_STATUS_SUCCESS, NULL, 0);
 		break;
+	}
 	default:
 		send_cmd_done(fd, tid, UUID_SMS, cid, MBIM_STATUS_NO_DEVICE_SUPPORT, NULL, 0);
 		break;

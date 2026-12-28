@@ -110,8 +110,8 @@ apply_watchdog() {
 
 apply_optimizer() {
     if [ -d /sys/module/usb_f_rndis/parameters ]; then
-        echo 10 > /sys/module/usb_f_rndis/parameters/rndis_dl_max_pkt_per_xfer 2>/dev/null
-        echo 10 > /sys/module/usb_f_rndis/parameters/rndis_ul_max_pkt_per_xfer 2>/dev/null
+        echo 36 > /sys/module/usb_f_rndis/parameters/rndis_dl_max_pkt_per_xfer 2>/dev/null
+        echo 28 > /sys/module/usb_f_rndis/parameters/rndis_ul_max_pkt_per_xfer 2>/dev/null
     fi
     if [ "$(get_setting cpu_frequency)" = 1 ]; then
         for core in 6 7; do

@@ -248,13 +248,13 @@ if [ -x /debug_ramdisk/ethtool ] && [ ! -x /system/bin/ethtool ]; then
     ln -sf /debug_ramdisk/ethtool /data/adb/ethtool 2>/dev/null || true
 fi
 
-# Tune USB RNDIS multi-packet aggregation (default 4 for low jitter; user-tunable via rndis_tuning), GSO, qmult, and txqueuelen=1000
+# Tune USB RNDIS multi-packet aggregation (default DL=36/UL=28 <65532B GPD_BUF_SIZE; <256B real-time bypasses hold queue)
 apply_rndis_tuning() {
     RNDIS_CONF="$ETH_STATE/rndis_tuning"
-    DL_PKT=4; UL_PKT=4; RNDIS_GSO=1; TX_WAKE=32; RNDIS_QMULT=""
+    DL_PKT=36; UL_PKT=28; RNDIS_GSO=1; TX_WAKE=32; RNDIS_QMULT=""
     if [ -r "$RNDIS_CONF" ]; then
-        v=$(sed -n 's/^dl_max_pkt=//p' "$RNDIS_CONF" | tail -n 1); case "$v" in ''|*[!0-9]*) ;; *) [ "$v" -ge 1 ] && [ "$v" -le 32 ] && DL_PKT=$v ;; esac
-        v=$(sed -n 's/^ul_max_pkt=//p' "$RNDIS_CONF" | tail -n 1); case "$v" in ''|*[!0-9]*) ;; *) [ "$v" -ge 1 ] && [ "$v" -le 32 ] && UL_PKT=$v ;; esac
+        v=$(sed -n 's/^dl_max_pkt=//p' "$RNDIS_CONF" | tail -n 1); case "$v" in ''|*[!0-9]*) ;; *) [ "$v" -ge 1 ] && [ "$v" -le 36 ] && DL_PKT=$v ;; esac
+        v=$(sed -n 's/^ul_max_pkt=//p' "$RNDIS_CONF" | tail -n 1); case "$v" in ''|*[!0-9]*) ;; *) [ "$v" -ge 1 ] && [ "$v" -le 28 ] && UL_PKT=$v ;; esac
         v=$(sed -n 's/^rndis_gso=//p' "$RNDIS_CONF" | tail -n 1); case "$v" in 0|1) RNDIS_GSO=$v ;; esac
         v=$(sed -n 's/^tx_wakeup_threshold=//p' "$RNDIS_CONF" | tail -n 1); case "$v" in ''|*[!0-9]*) ;; *) [ "$v" -ge 1 ] && [ "$v" -le 128 ] && TX_WAKE=$v ;; esac
         v=$(sed -n 's/^qmult=//p' "$RNDIS_CONF" | tail -n 1); case "$v" in ''|*[!0-9]*) ;; *) [ "$v" -ge 4 ] && [ "$v" -le 128 ] && RNDIS_QMULT=$v ;; esac

@@ -211,15 +211,15 @@ tune_ncm_link() {
     ncm_if="$1"
     [ -d "/sys/class/net/$ncm_if" ] || return 1
     # Never flush IP addresses — Android Tethering owns DHCP/IP/NAT/BPF offload!
-    "$IP_BIN" link set dev "$ncm_if" txqueuelen 2000 2>/dev/null || true
+    "$IP_BIN" link set dev "$ncm_if" txqueuelen 2500 2>/dev/null || true
     for q in /sys/class/net/"$ncm_if"/queues/rx-*/rps_cpus; do
         [ -w "$q" ] && echo 0 > "$q" 2>/dev/null || true
     done
     if [ -x "$TC_BIN" ]; then
         cur_q=$("$TC_BIN" qdisc show dev "$ncm_if" 2>/dev/null)
         case "$cur_q" in
-            *"qdisc fq_codel "*"target 3ms"*) ;;
-            *) "$TC_BIN" qdisc replace dev "$ncm_if" root fq_codel limit 1024 target 3ms interval 30ms quantum 1514 ecn 2>/dev/null || true ;;
+            *"qdisc fq_codel "*"limit 2048p"*"target 5ms"*) ;;
+            *) "$TC_BIN" qdisc replace dev "$ncm_if" root fq_codel limit 2048 target 5ms interval 50ms quantum 1514 ecn 2>/dev/null || true ;;
         esac
     fi
 }
