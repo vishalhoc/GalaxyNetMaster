@@ -1377,9 +1377,15 @@ static int decode_sms_submit_pdu(const uint8_t *pdu, uint32_t pdu_len,
 	*mr_out = 0;
 
 	uint32_t pos = 0;
-	uint8_t sca_len = pdu[pos++];
-	if (pos + sca_len >= pdu_len) return -2;
-	pos += sca_len;
+	if (pdu[0] == 0x00U || (pdu[0] <= 12U && pdu_len > (uint32_t)pdu[0] + 2U && (pdu[1] == 0x91U || pdu[1] == 0x81U || pdu[1] == 0xA1U))) {
+		uint8_t sca_len = pdu[pos++];
+		if (pos + sca_len >= pdu_len) return -2;
+		pos += sca_len;
+	} else if ((pdu[0] & 0x03U) != 0x01U) {
+		uint8_t sca_len = pdu[pos++];
+		if (pos + sca_len >= pdu_len) return -2;
+		pos += sca_len;
+	}
 
 	if (pos + 4 > pdu_len) return -3;
 	uint8_t fo = pdu[pos++];
@@ -1666,21 +1672,32 @@ static void handle_sms(int fd, uint32_t tid, uint32_t cid, uint32_t cmd_type,
 		}
 		const uint8_t *pdu = in + off;
 		uint32_t pdu_len = sz;
-		/* Unwrap nested MBIM_SMS_SEND_PDU (PduDataOffset + PduDataLength) if present */
+		/* Unwrap MBIM_SMS_SEND_PDU: either (Offset, Size) pair OR (Length, Data[]) */
 		if (sz >= 12) {
-			uint32_t ioff = get32(pdu + 0);
-			uint32_t ilen = get32(pdu + 4);
-			if (ioff >= 8 && ilen >= 7 && ioff + ilen <= sz) {
-				pdu = pdu + ioff;
-				pdu_len = ilen;
+			uint32_t w0 = get32(pdu + 0);
+			uint32_t w1 = get32(pdu + 4);
+			if (w0 >= 8 && w1 >= 7 && w0 + w1 <= sz) {
+				pdu = pdu + w0;
+				pdu_len = w1;
+			} else if (w0 >= 7 && w0 <= 180 && (w0 == sz - 4 || w0 == sz)) {
+				/* Leading uint32 PduDataLength (Windows sends w0 == sz when RefPdu.Size == PduDataLength!) */
+				uint32_t avail = (in_len > off + 4) ? (in_len - off - 4) : 0;
+				pdu = pdu + 4;
+				pdu_len = (w0 <= avail) ? w0 : avail;
 			}
 		}
 		char dest[32];
 		char body[480];
 		uint32_t mr = 0;
 		int drc = decode_sms_submit_pdu(pdu, pdu_len, dest, sizeof(dest), body, sizeof(body), &mr);
+		fprintf(stderr, "gnm_mbimd: SMS send raw fmt=%u off=%u sz=%u in_len=%u pdu_len=%u drc=%d\n",
+			fmt, off, sz, in_len, pdu_len, drc);
 		if (drc != 0) {
-			fprintf(stderr, "gnm_mbimd: SMS submit decode failed rc=%d pdu_len=%u\n", drc, pdu_len);
+			char hx[128];
+			size_t hp = 0;
+			for (uint32_t i = 0; i < pdu_len && hp + 3 < sizeof(hx); i++)
+				hp += (size_t)snprintf(hx + hp, sizeof(hx) - hp, "%02x", pdu[i]);
+			fprintf(stderr, "gnm_mbimd: SMS submit decode failed rc=%d pdu_len=%u hex=%s\n", drc, pdu_len, hx);
 			send_cmd_done(fd, tid, UUID_SMS, cid, 1U, NULL, 0);
 			break;
 		}
@@ -1794,7 +1811,14 @@ int main(int argc, char **argv) {
 				fprintf(stderr, "gnm_mbimd: EXT cid=%u type=%u len=%u tid=%u\n", cid, cmd_type, in_len, tid);
 				handle_basic_connect_ext(fd, tid, cid, cmd_type, in, in_len);
 			} else if (memcmp(uuid, UUID_SMS, 16) == 0) {
-				fprintf(stderr, "gnm_mbimd: SMS cid=%u type=%u len=%u tid=%u\n", cid, cmd_type, in_len, tid);
+				fprintf(stderr, "gnm_mbimd: SMS cid=%u type=%u len=%u n=%zd tid=%u\n", cid, cmd_type, in_len, n, tid);
+				if (cid == CID_SMS_SEND && n > 48) {
+					char hx[256];
+					size_t hp = 0;
+					for (ssize_t i = 48; i < n && hp + 3 < sizeof(hx); i++)
+						hp += (size_t)snprintf(hx + hp, sizeof(hx) - hp, "%02x", buf[i]);
+					fprintf(stderr, "gnm_mbimd: SMS_SEND_BUF=%s\n", hx);
+				}
 				handle_sms(fd, tid, cid, cmd_type, in, in_len);
 			} else if (memcmp(uuid, UUID_MS_UICC_LOW_LEVEL, 16) == 0) {
 				fprintf(stderr, "gnm_mbimd: UICC cid=%u type=%u tid=%u\n", cid, cmd_type, tid);
