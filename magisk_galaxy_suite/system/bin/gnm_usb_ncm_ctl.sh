@@ -7,6 +7,7 @@
 
 STATE_DIR="/data/adb/galaxy_suite_companion"
 FLAG_FILE="$STATE_DIR/usb_ncm_mode"
+QMULT_FILE="$STATE_DIR/ncm_qmult"
 OLD_PID_FILE="$STATE_DIR/ncm_dhcp.pid"
 OLD_UDHCPD_CONF="$STATE_DIR/ncm_udhcpd.conf"
 OLD_LEASE_FILE="$STATE_DIR/ncm_dhcp.leases"
@@ -40,6 +41,40 @@ mkdir -p "$STATE_DIR"
 
 log_ncm() {
     printf '[%s] %s\n' "$(date '+%F %T' 2>/dev/null)" "$*" >> "$LOG_FILE"
+}
+
+get_ncm_qmult() {
+    v=$(cat "$QMULT_FILE" 2>/dev/null | tr -dc '0-9')
+    case "$v" in
+        1|2|4|8|16|32) echo "$v" ;;
+        *) echo "4" ;;
+    esac
+}
+
+cmd_set_qmult() {
+    val=$(printf '%s' "$1" | tr -dc '0-9')
+    case "$val" in
+        1|2|4|8|16|32) ;;
+        *) echo "ERROR|Invalid qmult ($1). Choose 1, 2, 4, 8, 16, or 32."; exit 1 ;;
+    esac
+    reapply="${2:-0}"
+    printf '%s\n' "$val" > "$QMULT_FILE"
+    [ -w "$NCM_FUNC/qmult" ] && echo "$val" > "$NCM_FUNC/qmult" 2>/dev/null || true
+    log_ncm "Saved ncm.gs0/qmult=$val (reapply=$reapply)"
+    if [ "$reapply" = "1" ] && [ "$(get_active_f1)" = "ncm.gs0" ]; then
+        # Force gadget rebind so u_ether reallocates BOTH RX (UL) & TX (DL) request rings!
+        unbind_note=$(echo "none" > "$GADGET/UDC" 2>&1 || true)
+        sleep 0.3
+        [ -w "$NCM_FUNC/qmult" ] && echo "$val" > "$NCM_FUNC/qmult" 2>/dev/null || true
+        echo "$UDC_NAME" > "$GADGET/UDC" 2>/dev/null || true
+        sleep 1
+        ncm_if=$(get_ncm_iface || true)
+        [ -n "$ncm_if" ] && ncm_if=$(ensure_eth0_name "$ncm_if")
+        [ -n "$ncm_if" ] && ensure_native_tether "$ncm_if" >/dev/null 2>&1 || true
+        echo "OK|Applied NCM qmult=$val (DL & UL queues reallocated on ${ncm_if:-eth0})."
+        return 0
+    fi
+    echo "OK|Saved NCM qmult=$val (applies on next NCM bind/switch)."
 }
 
 get_active_f1() {
@@ -333,7 +368,8 @@ cmd_enable() {
         echo "ERROR|Failed to create $NCM_FUNC."
         exit 4
     }
-    [ -w "$NCM_FUNC/qmult" ] && echo 4 > "$NCM_FUNC/qmult" 2>/dev/null || true
+    ncm_qmult=$(get_ncm_qmult)
+    [ -w "$NCM_FUNC/qmult" ] && echo "$ncm_qmult" > "$NCM_FUNC/qmult" 2>/dev/null || true
     [ -w "$NCM_FUNC/dev_addr" ] && echo "$NCM_DEV_MAC" > "$NCM_FUNC/dev_addr" 2>/dev/null || true
     [ -w "$NCM_FUNC/host_addr" ] && echo "$NCM_HOST_MAC" > "$NCM_FUNC/host_addr" 2>/dev/null || true
 
@@ -515,6 +551,8 @@ cmd_status() {
     fi
     persist=0
     [ "$(cat "$FLAG_FILE" 2>/dev/null)" = "1" ] && persist=1
+    live_qmult=$(cat "$NCM_FUNC/qmult" 2>/dev/null | tr -dc '0-9')
+    [ -z "$live_qmult" ] && live_qmult=$(get_ncm_qmult)
 
     emit mode "$mode"
     emit f1 "$f1"
@@ -529,6 +567,7 @@ cmd_status() {
     emit upstream "$up_if"
     emit dns "$dns_now"
     emit persist "$persist"
+    emit qmult "$live_qmult"
     emit vid_pid "$(cat "$GADGET/idVendor" 2>/dev/null):$(cat "$GADGET/idProduct" 2>/dev/null)"
 }
 
@@ -536,6 +575,7 @@ case "${1:-status}" in
     enable) cmd_enable ;;
     disable) restore_rndis_gadget; echo "OK|Restored stock RNDIS+ADB mode." ;;
     reconcile) cmd_reconcile ;;
+    set-qmult) shift; cmd_set_qmult "$@" ;;
     status) cmd_status ;;
-    *) echo "Usage: $0 {status|enable|disable|reconcile}"; exit 1 ;;
+    *) echo "Usage: $0 {status|enable|disable|reconcile|set-qmult <1|2|4|8|16|32> [0|1]}"; exit 1 ;;
 esac

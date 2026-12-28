@@ -297,6 +297,49 @@ fun WiredTetherScreen() {
                 InfoRow("DNS", ncmStatus.dns)
             }
             InfoRow("Default on Boot", if (ncmStatus.persistEnabled) "CDC-NCM (auto-restored & retried on boot)" else "RNDIS (stock)")
+            InfoRow("Queue Multiplier (qmult)", "${ncmStatus.qmult} (controls both DL & UL USB request rings)")
+            Spacer(Modifier.height(6.dp))
+            Text("NCM qmult (DL & UL queue depth = qmult × DEFAULT_QLEN):", style = MaterialTheme.typography.labelSmall, color = TextPrimary)
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                listOf(1 to "1 (Low Jitter)", 4 to "4 (Balanced)", 8 to "8 (Fast)", 16 to "16 (Max)").forEach { (qVal, label) ->
+                    val isSel = ncmStatus.qmult == qVal
+                    FilterChip(
+                        selected = isSel,
+                        enabled = !ncmSwitching,
+                        onClick = {
+                            coroutineScope.launch {
+                                ncmSwitching = true
+                                actionMsg = UsbTetherManager.setNcmQmult(qVal, reapply = ncmStatus.mode == "NCM")
+                                refresh()
+                                ncmSwitching = false
+                            }
+                        },
+                        modifier = Modifier.weight(1f),
+                        label = {
+                            Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                                Text(label, style = MaterialTheme.typography.labelSmall, maxLines = 1, fontSize = 9.sp, fontWeight = if (isSel) FontWeight.Bold else FontWeight.Normal)
+                            }
+                        },
+                        shape = RoundedCornerShape(16.dp),
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = AccentCyan.copy(alpha = 0.22f),
+                            selectedLabelColor = AccentCyan,
+                            containerColor = DarkPanel,
+                            labelColor = TextSecondary
+                        ),
+                        border = FilterChipDefaults.filterChipBorder(
+                            enabled = !ncmSwitching,
+                            selected = isSel,
+                            borderColor = if (isSel) AccentCyan.copy(alpha = 0.6f) else DarkCardBorder
+                        )
+                    )
+                }
+            }
+            Text(
+                "Lower qmult (1–4) keeps both RX (UL) & TX (DL) rings shallow for lowest jitter; higher qmult (8–16) increases burst throughput on both download and upload.",
+                style = MaterialTheme.typography.labelSmall,
+                color = TextSecondary
+            )
             Spacer(Modifier.height(6.dp))
             Text(
                 "CDC-NCM is the newest, lowest-jitter USB tethering protocol with a built-in Windows 11 driver (UsbNcm.sys) supported by this kernel and USB 2.0 musb-hdrc hardware (ECM/EEM lack Windows inbox drivers; USB4/MBIM aren't supported). Selecting NCM persists across reboots by renaming usb0 → eth0 for Android's native Tethering service and retrying cleanly if boot is still settling.",

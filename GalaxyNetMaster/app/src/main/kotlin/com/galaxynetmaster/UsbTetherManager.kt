@@ -19,6 +19,7 @@ data class UsbNcmStatus(
     val upstream: String = "",
     val dns: String = "",
     val persistEnabled: Boolean = false,
+    val qmult: Int = 4,
     val vidPid: String = ""
 )
 
@@ -51,6 +52,7 @@ object UsbTetherManager {
             upstream = m["upstream"].orEmpty(),
             dns = m["dns"].orEmpty(),
             persistEnabled = m["persist"] == "1",
+            qmult = m["qmult"]?.toIntOrNull() ?: 4,
             vidPid = m["vid_pid"].orEmpty()
         )
     }
@@ -66,6 +68,21 @@ object UsbTetherManager {
             out.contains("OK|") -> out.substringAfter("OK|").substringBefore('\n').trim()
             out.contains("ERROR|") -> out.substringAfter("ERROR|").substringBefore('\n').trim()
             else -> out.ifBlank { "USB NCM switch returned exit ${res.exitCode}." }
+        }
+    }
+
+    suspend fun setNcmQmult(qmult: Int, reapply: Boolean = true): String = withContext(Dispatchers.IO) {
+        val safe = qmult.coerceIn(1, 32)
+        val re = if (reapply) "1" else "0"
+        val res = RootShell.run(
+            "[ -x '$NCM_CTL' ] || { echo 'ERROR|gnm_usb_ncm_ctl.sh missing.'; exit 2; }; sh '$NCM_CTL' set-qmult $safe $re",
+            timeoutSecs = 25
+        )
+        val out = res.output.ifBlank { res.stderr }
+        when {
+            out.contains("OK|") -> out.substringAfter("OK|").substringBefore('\n').trim()
+            out.contains("ERROR|") -> out.substringAfter("ERROR|").substringBefore('\n').trim()
+            else -> out.ifBlank { "NCM qmult update returned exit ${res.exitCode}." }
         }
     }
 
