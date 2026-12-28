@@ -31,20 +31,34 @@ fun PerformanceScreen() {
     var stockApplying by remember { mutableStateOf(false) }
     var unclampApplying by remember { mutableStateOf(false) }
     var lock5gApplying by remember { mutableStateOf(false) }
+    var actionBusy by remember { mutableStateOf(false) }
     var actionOutput by remember { mutableStateOf("") }
 
     fun refresh() {
         scope.launch {
             loading = true
-            status = PerfManager.getStatus()
-            loading = false
+            try {
+                status = PerfManager.getStatus()
+            } catch (e: Exception) {
+                actionOutput = "Status refresh failed: ${e.message ?: "unknown error"}"
+            } finally {
+                loading = false
+            }
         }
     }
 
     fun run(block: suspend () -> String) {
+        if (actionBusy) return
         scope.launch {
-            actionOutput = block()
-            status = PerfManager.getStatus()
+            actionBusy = true
+            try {
+                actionOutput = block()
+                status = PerfManager.getStatus()
+            } catch (e: Exception) {
+                actionOutput = "Action failed: ${e.message ?: "unknown error"}"
+            } finally {
+                actionBusy = false
+            }
         }
     }
 
@@ -52,7 +66,9 @@ fun PerformanceScreen() {
         refresh()
         while (true) {
             delay(3000)
-            status = PerfManager.getStatus()
+            if (!actionBusy && !perfApplying && !stockApplying && !unclampApplying && !lock5gApplying) {
+                try { status = PerfManager.getStatus() } catch (_: Exception) {}
+            }
         }
     }
 
@@ -251,7 +267,7 @@ fun PerformanceScreen() {
             ThrottleToggleCard("5G Power-Saving & Always-On Data", if (status.networkThrottleDisabled) "smart_5g=0 · always_on=${status.mobileDataAlwaysOn}" else "5G power-saving active", status.networkThrottleDisabled) {
                 run { PerfManager.setNetworkThrottling(it) }
             }
-            ThrottleToggleCard("Pin Network IRQs to Big Cores (0xC0)", if (status.irqAffinityPinned) "DPMAIF_AP & musb-hdrc pinned to A76 (cores 6–7)" else "Sprayed across all 8 cores (little+big)", status.irqAffinityPinned) {
+            ThrottleToggleCard("Pin Network IRQs (Split 80/40/20)", if (status.irqAffinityPinned) "DPMAIF_AP→CPU7 · musb-hdrc→CPU6 · wlan0→CPU5" else "Sprayed across all 8 cores (little+big)", status.irqAffinityPinned) {
                 run { PerfManager.setIrqBigCorePin(it) }
             }
             ThrottleToggleCard("Hotspot Power-Save, Coex & Scan Throttle Off", if (status.hotspotThrottleDisabled) "SoftAP PS=0 · coex=0 · scan_throttle=0" else "Stock Hotspot power-save active", status.hotspotThrottleDisabled) {

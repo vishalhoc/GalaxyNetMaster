@@ -60,16 +60,18 @@ object PerfManager {
 
     suspend fun getStatus(): PerfStatus = withContext(Dispatchers.IO) {
         val script = """
+            emit() { printf '%s=%s\n' "${'$'}1" "${'$'}(printf '%s' "${'$'}2" | tr '\r\n' '  ' | sed 's/  */ /g;s/^ //;s/ ${'$'}//')"; }
             cpu=0; ap=0; bat=0; nr=0; wmt=0; chg=0
             for z in /sys/class/thermal/thermal_zone*; do
                 t=${'$'}(cat "${'$'}z/type" 2>/dev/null)
                 val=${'$'}(cat "${'$'}z/temp" 2>/dev/null)
+                case "${'$'}val" in ''|*[!0-9-]*) continue ;; esac
                 case "${'$'}t" in
                     mtktscpu) cpu=${'$'}((val / 1000)) ;;
                     mtktsAP) ap=${'$'}((val / 1000)) ;;
                     battery|mtktsbattery) [ ${'$'}bat -eq 0 ] && bat=${'$'}((val / 1000)) ;;
                     mtktsbtsnrpa) nr=${'$'}((val / 1000)) ;;
-                    mtktswmt) wmt=${'$'}((val / 1000)) ;;
+                    mtktswmt) [ ${'$'}val -gt 0 ] && wmt=${'$'}((val / 1000)) ;;
                     mtktscharger) chg=${'$'}((val / 1000)) ;;
                 esac
             done
@@ -79,8 +81,8 @@ object PerfManager {
             max6=${'$'}(cat /sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq 2>/dev/null || echo 0)
 
             gpu_var=${'$'}(cat /proc/gpufreq/gpufreq_var_dump 2>/dev/null)
-            gpu_freq=${'$'}(echo "${'$'}gpu_var" | grep -o 'real) freq: [0-9]*' | awk '{print ${'$'}3}')
-            gpu_load=${'$'}(echo "${'$'}gpu_var" | grep -o 'gpu_loading = [0-9]*' | awk '{print ${'$'}3}')
+            gpu_freq=${'$'}(echo "${'$'}gpu_var" | grep -o 'real) freq: [0-9]*' | head -n 1 | awk '{print ${'$'}3}')
+            gpu_load=${'$'}(echo "${'$'}gpu_var" | grep -o 'gpu_loading = [0-9]*' | head -n 1 | awk '{print ${'$'}3}')
             [ -z "${'$'}gpu_freq" ] && gpu_freq=0
             [ -z "${'$'}gpu_load" ] && gpu_load=0
 
@@ -94,16 +96,16 @@ object PerfManager {
             ppm_force_dis=${'$'}(echo "${'$'}ppm_stat" | grep -i 'PPM_POLICY_FORCE_LIMIT' | grep -c 'disabled')
             ppm_on_list=${'$'}(echo "${'$'}ppm_stat" | grep 'enabled' | sed -n 's/.*\[\([0-9]*\)\].*/\1/p' | tr '\n' ',')
 
+            # Match exact table row column $1 (avoid header line "means disable THERMAL ... & ...")
             gpu_lim=${'$'}(cat /proc/gpufreq/gpufreq_limit_table 2>/dev/null)
-            gpu_therm_en=${'$'}(echo "${'$'}gpu_lim" | awk '/THERMAL/{print ${'$'}5}')
-            gpu_pbm_en=${'$'}(echo "${'$'}gpu_lim" | awk '/PBM/{print ${'$'}5}')
+            gpu_therm_en=${'$'}(echo "${'$'}gpu_lim" | awk '${'$'}1=="THERMAL"{print ${'$'}5; exit}')
+            gpu_pbm_en=${'$'}(echo "${'$'}gpu_lim" | awk '${'$'}1=="PBM"{print ${'$'}5; exit}')
             gpu_unthrottled=0; [ "${'$'}gpu_therm_en" = "0" ] && gpu_unthrottled=1
             gpu_pbm_dis=0; [ "${'$'}gpu_pbm_en" = "0" ] && gpu_pbm_dis=1
 
             up_rate=${'$'}(cat /sys/devices/system/cpu/cpufreq/schedutil/up_rate_limit_us 2>/dev/null || echo 1000)
             sched_boost=0; [ "${'$'}up_rate" -le 500 ] 2>/dev/null && sched_boost=1
 
-            # Deep cpuidle state check (states 1..4)
             idle_found=0; idle_dis=1
             for s in /sys/devices/system/cpu/cpu0/cpuidle/state[1-9]; do
                 [ -f "${'$'}s/disable" ] || continue
@@ -112,7 +114,6 @@ object PerfManager {
             done
             [ "${'$'}idle_found" = "0" ] && idle_dis=0
 
-            # Cooling devices (total & actively clamping)
             cool_count=0; active_cool=0; mutt_active=0; wmt_active=0
             for d in /sys/class/thermal/cooling_device*; do
                 [ -d "${'$'}d" ] || continue
@@ -136,13 +137,11 @@ object PerfManager {
             [ "${'$'}wmt_active" = "0" ] && [ -f /data/adb/galaxy_suite_companion/wmt_thermal_off ] && wmt_unclamped=1
             clmutt_sum="CA=${'$'}{ca_ctrl:-0} PA=${'$'}{pa_ctrl:-0} SCG_OFF=${'$'}{scg_off:-0}"
 
-            # Daemons (check REAL running processes, not just package state!)
             sdhms_dis=${'$'}(pm list packages -d 2>/dev/null | grep -c 'com.sec.android.sdhms')
             sdhms_run=0; pidof com.sec.android.sdhms >/dev/null 2>&1 && sdhms_run=1
             thermald_run=0; [ "${'$'}(getprop init.svc.thermald 2>/dev/null)" = "running" ] && thermald_run=1
             sec_therm_run=0; [ "${'$'}(getprop init.svc.sec-thermal-1-0 2>/dev/null)" = "running" ] && sec_therm_run=1
 
-            # ThermalHAL override (use dumpsys thermalservice; NEVER stop sec-thermal-1-0!)
             therm_ovr=0
             if [ "${'$'}sec_therm_run" = "1" ]; then
                 timeout 1 dumpsys thermalservice 2>/dev/null | grep -q 'IsStatusOverride: true' && therm_ovr=1
@@ -151,7 +150,7 @@ object PerfManager {
                 therm_ovr=1
             fi
 
-            # Grip / SAR backoff (A96T3X6 grip_sar_enable always reads back 1 on SM-M326B)
+            # A96T3X6 grip_sar_enable always reads back 1 on SM-M326B; check noti_enable + RIL prop
             noti_en=${'$'}(cat /sys/class/sensors/grip_sensor/noti_enable 2>/dev/null || cat /sys/devices/virtual/sensors/grip_sensor/noti_enable 2>/dev/null || echo 1)
             backoff_val=${'$'}(getprop ril.backoffstate 2>/dev/null || echo 4)
             sar_dis_prop=${'$'}(getprop persist.vendor.radio.sar.disabled 2>/dev/null || echo 0)
@@ -160,11 +159,9 @@ object PerfManager {
                 sar_off=1
             fi
 
-            # syslimiter & sspm
             syslim=${'$'}(cat /proc/perfmgr/syslimiter/syslimiter_force_disable 2>/dev/null || echo 0)
             sspm_th=${'$'}(cat /proc/driver/thermal/sspm_thermal_throttle 2>/dev/null | grep -o '[0-9]*' | tail -n 1)
 
-            # Radio & Android power saving
             smart5g=${'$'}(getprop persist.vendor.radio.smart_5g_enabled)
             ap_ps=${'$'}(settings get secure wifi_ap_smart_power_save 2>/dev/null || settings get global wifi_ap_smart_power_save 2>/dev/null || echo 1)
             wifi_ps=${'$'}(settings get global wifi_power_save 2>/dev/null || echo 120)
@@ -178,58 +175,108 @@ object PerfManager {
             hs_band_val=${'$'}(settings get global wifi_hotspot_ap_band 2>/dev/null || echo 1)
             hs_flag=0; [ -f /data/adb/hotspot_antithrottle_active ] && hs_flag=1
 
-            # Check IRQ affinity on DPMAIF_AP (modem) & musb-hdrc (USB)
+            # Accept split IRQ layout (80/40/20) OR combined big-core mask (c0)
             irq_pin=0
             for irq in ${'$'}(awk -F: '/DPMAIF_AP|musb-hdrc/ {print ${'$'}1}' /proc/interrupts 2>/dev/null | tr -d ' '); do
-                aff=${'$'}(cat "/proc/irq/${'$'}irq/smp_affinity" 2>/dev/null | tr 'A-F' 'a-f')
-                [ "${'$'}aff" = "c0" ] && irq_pin=1
+                aff=${'$'}(cat "/proc/irq/${'$'}irq/smp_affinity" 2>/dev/null | tr 'A-F' 'a-f' | tr -d ' \n')
+                case "${'$'}aff" in 80|40|c0) irq_pin=1 ;; esac
             done
 
-            printf '%s\n' "${'$'}cpu|${'$'}ap|${'$'}bat|${'$'}nr|${'$'}wmt|${'$'}chg|${'$'}cur0|${'$'}cur6|${'$'}max6|${'$'}gpu_freq|${'$'}gpu_load|${'$'}ppm_boost|${'$'}ppm_hard_dis|${'$'}ppm_user_dis|${'$'}ppm_thro_dis|${'$'}ppm_pwr_dis|${'$'}ppm_dlpt_dis|${'$'}ppm_force_dis|${'$'}ppm_on_list|${'$'}gpu_unthrottled|${'$'}gpu_pbm_dis|${'$'}sched_boost|${'$'}idle_dis|${'$'}cool_count|${'$'}active_cool|${'$'}mutt_unclamped|${'$'}wmt_unclamped|${'$'}clmutt_sum|${'$'}sdhms_dis|${'$'}sdhms_run|${'$'}thermald_run|${'$'}sec_therm_run|${'$'}therm_ovr|${'$'}sar_off|${'$'}syslim|${'$'}{sspm_th:-0}|${'$'}smart5g|${'$'}ap_ps|${'$'}wifi_ps|${'$'}scan_th|${'$'}mdata_on|${'$'}toff_dis|${'$'}doze_st|${'$'}app_sb|${'$'}swlan0_up|${'$'}cam_active|${'$'}hs_band_val|${'$'}hs_flag|${'$'}irq_pin"
+            emit cpu "${'$'}cpu"
+            emit ap "${'$'}ap"
+            emit bat "${'$'}bat"
+            emit nr "${'$'}nr"
+            emit wmt "${'$'}wmt"
+            emit chg "${'$'}chg"
+            emit cur0 "${'$'}cur0"
+            emit cur6 "${'$'}cur6"
+            emit max6 "${'$'}max6"
+            emit gpu_freq "${'$'}gpu_freq"
+            emit gpu_load "${'$'}gpu_load"
+            emit ppm_boost "${'$'}ppm_boost"
+            emit ppm_hard_dis "${'$'}ppm_hard_dis"
+            emit ppm_user_dis "${'$'}ppm_user_dis"
+            emit ppm_thro_dis "${'$'}ppm_thro_dis"
+            emit ppm_pwr_dis "${'$'}ppm_pwr_dis"
+            emit ppm_dlpt_dis "${'$'}ppm_dlpt_dis"
+            emit ppm_force_dis "${'$'}ppm_force_dis"
+            emit ppm_on_list "${'$'}ppm_on_list"
+            emit gpu_unthrottled "${'$'}gpu_unthrottled"
+            emit gpu_pbm_dis "${'$'}gpu_pbm_dis"
+            emit sched_boost "${'$'}sched_boost"
+            emit idle_dis "${'$'}idle_dis"
+            emit cool_count "${'$'}cool_count"
+            emit active_cool "${'$'}active_cool"
+            emit mutt_unclamped "${'$'}mutt_unclamped"
+            emit wmt_unclamped "${'$'}wmt_unclamped"
+            emit clmutt_sum "${'$'}clmutt_sum"
+            emit sdhms_dis "${'$'}sdhms_dis"
+            emit sdhms_run "${'$'}sdhms_run"
+            emit thermald_run "${'$'}thermald_run"
+            emit sec_therm_run "${'$'}sec_therm_run"
+            emit therm_ovr "${'$'}therm_ovr"
+            emit sar_off "${'$'}sar_off"
+            emit syslim "${'$'}syslim"
+            emit sspm_th "${'$'}{sspm_th:-0}"
+            emit smart5g "${'$'}smart5g"
+            emit ap_ps "${'$'}ap_ps"
+            emit wifi_ps "${'$'}wifi_ps"
+            emit scan_th "${'$'}scan_th"
+            emit mdata_on "${'$'}mdata_on"
+            emit toff_dis "${'$'}toff_dis"
+            emit doze_st "${'$'}doze_st"
+            emit app_sb "${'$'}app_sb"
+            emit swlan0_up "${'$'}swlan0_up"
+            emit cam_active "${'$'}cam_active"
+            emit hs_band_val "${'$'}hs_band_val"
+            emit hs_flag "${'$'}hs_flag"
+            emit irq_pin "${'$'}irq_pin"
         """.trimIndent()
 
-        val raw = RootShell.run(script, timeoutSecs = 15).stdout.trim()
-        val p = raw.split("|")
-        fun i(idx: Int, def: Int = 0) = p.getOrNull(idx)?.trim()?.toIntOrNull() ?: def
-        fun s(idx: Int, def: String = "") = p.getOrNull(idx)?.trim()?.ifBlank { def } ?: def
+        val map = RootShell.run(script, timeoutSecs = 15).stdout.lineSequence().mapNotNull { line ->
+            val idx = line.indexOf('=')
+            if (idx <= 0) null else line.substring(0, idx).trim() to line.substring(idx + 1).trim()
+        }.toMap()
+        fun i(key: String, def: Int = 0) = map[key]?.toIntOrNull() ?: def
+        fun s(key: String, def: String = "") = map[key]?.ifBlank { def } ?: def
 
-        val ppmBoost = i(11) > 0
-        val ppmHardDis = i(12) > 0
-        val ppmUserDis = i(13) > 0
-        val ppmThroDis = i(14) > 0
-        val ppmPwrDis = i(15) > 0
-        val ppmDlptDis = i(16) > 0
-        val ppmForceDis = i(17) > 0
+        val ppmBoost = i("ppm_boost") > 0
+        val ppmHardDis = i("ppm_hard_dis") > 0
+        val ppmUserDis = i("ppm_user_dis") > 0
+        val ppmThroDis = i("ppm_thro_dis") > 0
+        val ppmPwrDis = i("ppm_pwr_dis") > 0
+        val ppmDlptDis = i("ppm_dlpt_dis") > 0
+        val ppmForceDis = i("ppm_force_dis") > 0
         val ppmAllThermalDis = ppmThroDis && ppmPwrDis && ppmDlptDis && ppmForceDis
-        val gpuUnthrottled = i(19) > 0
-        val gpuPbmDis = i(20) > 0
-        val schedBoost = i(21) > 0
-        val idleDeepDis = i(22) > 0
-        val muttUnclamped = i(25) > 0
-        val wmtUnclamped = i(26) > 0
-        val sdhmsDis = i(28) > 0
-        val sdhmsRun = i(29) > 0
-        val thermaldRun = i(30) > 0
-        val secThermRun = i(31) > 0
-        val thermOvr = i(32) > 0
-        val sarOff = i(33) > 0
-        val syslimOff = i(34) == 1
-        val sspmOff = i(35) == 0
-        val smart5g = s(36)
-        val apPs = s(37, "1")
-        val wifiPs = s(38, "120")
-        val scanTh = s(39, "1")
-        val mdataOn = s(40, "0") == "1"
-        val tetherOffloadEn = s(41, "1") == "0"
-        val dozeSt = s(42, "UNKNOWN")
-        val appSb = s(43, "1")
-        val hotspotActive = i(44) == 1
-        val camActive = i(45) == 1
-        val hsBandVal = s(46, "1")
-        val hsFlag = i(47) == 1
-        val irqPinned = i(48) == 1
+        val gpuUnthrottled = i("gpu_unthrottled") > 0
+        val gpuPbmDis = i("gpu_pbm_dis") > 0
+        val schedBoost = i("sched_boost") > 0
+        val idleDeepDis = i("idle_dis") > 0
+        val muttUnclamped = i("mutt_unclamped") > 0
+        val wmtUnclamped = i("wmt_unclamped") > 0
+        val sdhmsDis = i("sdhms_dis") > 0
+        val sdhmsRun = i("sdhms_run") > 0
+        val thermaldRun = i("thermald_run") > 0
+        val secThermRun = i("sec_therm_run") > 0
+        val thermOvr = i("therm_ovr") > 0
+        val sarOff = i("sar_off") > 0
+        val syslimOff = i("syslim") == 1
+        val sspmOff = i("sspm_th") == 0
+        val smart5g = s("smart5g")
+        val apPs = s("ap_ps", "1")
+        val wifiPs = s("wifi_ps", "120")
+        val scanTh = s("scan_th", "1")
+        val mdataOn = s("mdata_on", "0") == "1"
+        val tetherOffloadEn = s("toff_dis", "1") == "0"
+        val dozeSt = s("doze_st", "UNKNOWN")
+        val appSb = s("app_sb", "1")
+        val hotspotActive = i("swlan0_up") == 1
+        val camActive = i("cam_active") == 1
+        val hsBandVal = s("hs_band_val", "1")
+        val hsFlag = i("hs_flag") == 1
+        val irqPinned = i("irq_pin") == 1
 
-        val cpuLocked = i(8) >= 2000000
+        val cpuLocked = i("max6") >= 2000000
         val samsungDis = sdhmsDis && !thermaldRun
         val netDisabled = smart5g == "0"
         val hotspotDisabled = (apPs == "0" || apPs == "null") && hsFlag
@@ -239,24 +286,24 @@ object PerfManager {
         val masterUnthrottled = ppmAllThermalDis && sarOff && thermOvr && netDisabled && wifiDisabled && dozeDisabled
 
         PerfStatus(
-            cpuTemp = i(0),
-            apTemp = i(1),
-            batteryTemp = i(2),
-            nrPaTemp = i(3),
-            wifiTemp = i(4),
-            chargerTemp = i(5),
-            cpuFreqLittleKhz = i(6),
-            cpuFreqBigKhz = i(7),
-            cpuMaxBigKhz = i(8),
-            gpuFreqKhz = i(9),
-            gpuLoadingPct = i(10),
+            cpuTemp = i("cpu"),
+            apTemp = i("ap"),
+            batteryTemp = i("bat"),
+            nrPaTemp = i("nr"),
+            wifiTemp = i("wmt"),
+            chargerTemp = i("chg"),
+            cpuFreqLittleKhz = i("cur0"),
+            cpuFreqBigKhz = i("cur6"),
+            cpuMaxBigKhz = i("max6"),
+            gpuFreqKhz = i("gpu_freq"),
+            gpuLoadingPct = i("gpu_load"),
             nrBandwidthMhz = "100",
             thermalDisabled = masterUnthrottled,
             cpuLock2Ghz = cpuLocked,
             ppmSysBoost = ppmBoost,
             ppmUserLimitsDisabled = ppmHardDis && ppmUserDis,
             ppmThermalAllDisabled = ppmAllThermalDis,
-            ppmEnabledPolicies = s(18).trimEnd(',').ifBlank { "none" },
+            ppmEnabledPolicies = s("ppm_on_list").trimEnd(',').ifBlank { "none" },
             gpuUnthrottled = gpuUnthrottled && gpuPbmDis,
             gpuPbmDisabled = gpuPbmDis,
             schedutilBoost = schedBoost,
@@ -282,8 +329,8 @@ object PerfManager {
                 else -> "Stock Managed"
             },
             hotspotActive = hotspotActive,
-            coolingDeviceCount = i(23),
-            activeCoolingCount = i(24),
+            coolingDeviceCount = i("cool_count"),
+            activeCoolingCount = i("active_cool"),
             wifiCamActive = camActive,
             wifiNss2x2 = hsFlag,
             wifiPowerUnlocked = hsFlag,
@@ -291,7 +338,7 @@ object PerfManager {
             hotspotChannelWidth = if (hsBandVal == "2") "80 MHz VHT80" else if (hsFlag) "40 MHz HT40" else "20 MHz",
             syslimiterDisabled = syslimOff,
             sspmThermalOff = sspmOff,
-            clmuttSummary = s(27),
+            clmuttSummary = s("clmutt_sum"),
             irqAffinityPinned = irqPinned
         )
     }
@@ -649,16 +696,29 @@ object PerfManager {
     }
 
     suspend fun setIrqBigCorePin(enable: Boolean): String = withContext(Dispatchers.IO) {
-        val mask = if (enable) "c0" else "ff"
-        RootShell.run("""
-            n=0
-            for irq in ${'$'}(awk -F: '/DPMAIF_AP|musb-hdrc/ {print ${'$'}1}' /proc/interrupts 2>/dev/null | tr -d ' '); do
-                if [ -w "/proc/irq/${'$'}irq/smp_affinity" ]; then
-                    echo "$mask" > "/proc/irq/${'$'}irq/smp_affinity" 2>/dev/null && n=${'$'}((n + 1))
-                fi
-            done
-            echo "Pinned ${'$'}n network IRQs (DPMAIF_AP / musb-hdrc) to mask 0x$mask."
-        """.trimIndent()).stdout
+        if (enable) {
+            RootShell.run("""
+                n=0
+                for irq in ${'$'}(awk -F: '/DPMAIF_AP/ {print ${'$'}1}' /proc/interrupts 2>/dev/null | tr -d ' '); do
+                    [ -w "/proc/irq/${'$'}irq/smp_affinity" ] && echo "80" > "/proc/irq/${'$'}irq/smp_affinity" 2>/dev/null && n=${'$'}((n + 1))
+                done
+                for irq in ${'$'}(awk -F: '/musb-hdrc/ {print ${'$'}1}' /proc/interrupts 2>/dev/null | tr -d ' '); do
+                    [ -w "/proc/irq/${'$'}irq/smp_affinity" ] && echo "40" > "/proc/irq/${'$'}irq/smp_affinity" 2>/dev/null && n=${'$'}((n + 1))
+                done
+                for irq in ${'$'}(awk -F: '/wlan0/ {print ${'$'}1}' /proc/interrupts 2>/dev/null | tr -d ' '); do
+                    [ -w "/proc/irq/${'$'}irq/smp_affinity" ] && echo "20" > "/proc/irq/${'$'}irq/smp_affinity" 2>/dev/null && n=${'$'}((n + 1))
+                done
+                echo "✓ Split ${'$'}n network IRQs across dedicated cores (DPMAIF_AP→CPU7/0x80, musb-hdrc→CPU6/0x40, wlan0→CPU5/0x20)."
+            """.trimIndent()).stdout
+        } else {
+            RootShell.run("""
+                n=0
+                for irq in ${'$'}(awk -F: '/DPMAIF_AP|musb-hdrc|wlan0/ {print ${'$'}1}' /proc/interrupts 2>/dev/null | tr -d ' '); do
+                    [ -w "/proc/irq/${'$'}irq/smp_affinity" ] && echo "ff" > "/proc/irq/${'$'}irq/smp_affinity" 2>/dev/null && n=${'$'}((n + 1))
+                done
+                echo "Reset ${'$'}n network IRQs to default mask 0xff."
+            """.trimIndent()).stdout
+        }
     }
 
     suspend fun setHotspotThrottling(disable: Boolean): String = withContext(Dispatchers.IO) {
