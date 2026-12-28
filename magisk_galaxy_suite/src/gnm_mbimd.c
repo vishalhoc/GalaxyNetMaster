@@ -873,6 +873,15 @@ int main(int argc, char **argv) {
 		if (pr == 0 || !(pfd.revents & POLLIN)) continue;
 
 		ssize_t n = read(fd, buf, sizeof(buf));
+		if (n == 0) {
+			fprintf(stderr, "gnm_mbimd: EOF on %s, exiting cleanly\n", MBIM_DEV);
+			break;
+		}
+		if (n < 0) {
+			if (errno == EINTR || errno == EAGAIN) continue;
+			fprintf(stderr, "gnm_mbimd: read error: %s\n", strerror(errno));
+			break;
+		}
 		if (n < 12) continue;
 
 		uint32_t mtype = get32(buf + 0);
