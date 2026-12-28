@@ -1,0 +1,502 @@
+#!/system/bin/sh
+# GalaxyNetMaster USB NCM Controller
+# Safely switches USB gadget between stock RNDIS+ADB and CDC-NCM+ADB.
+# Uses Android's native Tethering service (Java DhcpServer, DNS proxy to live ISP DNS,
+# IPv4 NAT, IPv6 SLAAC, BPF offload, and swlan0 LAN compat) with zero dual-DHCP conflicts,
+# plus low-jitter fq_codel + RPS=0 + txqueuelen=2000 tuning and automatic rollback to RNDIS.
+
+STATE_DIR="/data/adb/galaxy_suite_companion"
+FLAG_FILE="$STATE_DIR/usb_ncm_mode"
+OLD_PID_FILE="$STATE_DIR/ncm_dhcp.pid"
+OLD_UDHCPD_CONF="$STATE_DIR/ncm_udhcpd.conf"
+OLD_LEASE_FILE="$STATE_DIR/ncm_dhcp.leases"
+IFACE_FILE="$STATE_DIR/ncm_iface"
+UP_FILE="$STATE_DIR/ncm_upstream"
+DNS_FILE="$STATE_DIR/ncm_dns"
+LOG_FILE="/data/local/tmp/galaxy_suite_ncm.log"
+LOCK_FILE="$STATE_DIR/ncm_busy.lock"
+HELPER_SRC="/data/adb/modules/galaxy_suite_companion/system/bin/tethering_iface_ctl.jar"
+TETHERING_CP="/apex/com.android.tethering/javalib/framework-tethering.jar:/apex/com.android.tethering/javalib/framework-connectivity.jar"
+TC_BIN="/data/adb/modules/galaxy_suite_companion/system/bin/tc"
+[ -x "$TC_BIN" ] || TC_BIN="$(command -v tc 2>/dev/null)"
+
+GADGET="/config/usb_gadget/g1"
+NCM_FUNC="$GADGET/functions/ncm.gs0"
+RNDIS_FUNC="$GADGET/functions/rndis.gs4"
+ADB_FUNC="$GADGET/functions/ffs.adb"
+CFG="$GADGET/configs/b.1"
+UDC_NAME=$(getprop sys.usb.controller 2>/dev/null)
+[ -z "$UDC_NAME" ] && UDC_NAME="musb-hdrc"
+
+NCM_DEV_MAC="02:4e:43:4d:00:01"
+NCM_HOST_MAC="02:4e:43:4d:00:02"
+NCM_VID="0x18d1"
+NCM_PID="0x4eec"
+STOCK_VID="0x04e8"
+STOCK_PID="0x6864"
+TAG="GNM_NCM"
+
+mkdir -p "$STATE_DIR"
+
+log_ncm() {
+    printf '[%s] %s\n' "$(date '+%F %T' 2>/dev/null)" "$*" >> "$LOG_FILE"
+}
+
+get_active_f1() {
+    readlink "$CFG/f1" 2>/dev/null | sed 's|.*/||'
+}
+
+has_adb_link() {
+    for lnk in "$CFG"/f[0-9]*; do
+        [ "$(readlink "$lnk" 2>/dev/null | sed 's|.*/||')" = "ffs.adb" ] && return 0
+    done
+    return 1
+}
+
+get_ncm_iface() {
+    if [ -r "$NCM_FUNC/ifname" ]; then
+        n=$(cat "$NCM_FUNC/ifname" 2>/dev/null | tr -d '\r\n')
+        case "$n" in
+            ""|*"unnamed"*) ;;
+            *) [ -d "/sys/class/net/$n" ] && { echo "$n"; return 0; } ;;
+        esac
+    fi
+    for c in eth0 usb0 ncm0; do
+        [ -d "/sys/class/net/$c" ] && { echo "$c"; return 0; }
+    done
+    return 1
+}
+
+get_upstream_iface() {
+    for d in $(ls /sys/class/net 2>/dev/null | grep -E '^(rmnet|ccmni)[0-9]+$' | sort); do
+        if ip -4 addr show dev "$d" 2>/dev/null | grep -q 'inet '; then
+            if ip route show table "$d" 2>/dev/null | grep -q '^default '; then
+                echo "$d"
+                return 0
+            fi
+        fi
+    done
+    for d in $(ls /sys/class/net 2>/dev/null | grep -E '^(rmnet|ccmni)[0-9]+$' | sort); do
+        if ip -4 addr show dev "$d" 2>/dev/null | grep -q 'inet '; then
+            echo "$d"
+            return 0
+        fi
+    done
+    echo ""
+}
+
+get_isp_ipv4_dns() {
+    up="$1"
+    raw=""
+    if [ -n "$up" ]; then
+        raw=$(dumpsys connectivity 2>/dev/null | grep -A 4 "$up" | grep -oE 'DnsAddresses: \[[^]]*\]' | head -n 1)
+    fi
+    [ -z "$raw" ] && raw=$(dumpsys connectivity 2>/dev/null | grep -oE 'DnsAddresses: \[[^]]*\]' | head -n 1)
+    dns=$(printf '%s' "$raw" | grep -oE '[0-9]{1,3}(\.[0-9]{1,3}){3}' | awk '!seen[$0]++' | head -n 2 | tr '\n' ',' | sed 's/,$//')
+    echo "$dns"
+}
+
+get_tether_helper() {
+    [ -r "$HELPER_SRC" ] || return 1
+    h_hash=$(sha256sum "$HELPER_SRC" 2>/dev/null | awk '{print $1}')
+    [ -n "$h_hash" ] || return 1
+    helper="/data/local/tmp/gnm_tether_iface_${h_hash}.jar"
+    if [ ! -r "$helper" ] || [ "$(sha256sum "$helper" 2>/dev/null | awk '{print $1}')" != "$h_hash" ]; then
+        cp -f "$HELPER_SRC" "$helper" 2>/dev/null || return 1
+        chown 0:0 "$helper" 2>/dev/null || true
+        chmod 0644 "$helper" 2>/dev/null || return 1
+        chcon u:object_r:shell_data_file:s0 "$helper" 2>/dev/null || true
+    fi
+    echo "$helper"
+}
+
+tether_ctl() {
+    action="$1"
+    iface="$2"
+    helper=$(get_tether_helper) || return 1
+    su 1000 -c "CLASSPATH=$TETHERING_CP:$helper app_process /system/bin TetheringInterfaceControl $action $iface" 2>&1
+}
+
+is_android_tethered() {
+    dumpsys tethering 2>/dev/null | grep -Fq "$1 - TetheredState"
+}
+
+cleanup_legacy_ncm_net() {
+    if [ -f "$OLD_PID_FILE" ]; then
+        old_pid=$(cat "$OLD_PID_FILE" 2>/dev/null | tr -dc '0-9')
+        if [ -n "$old_pid" ] && kill -0 "$old_pid" 2>/dev/null; then
+            kill "$old_pid" 2>/dev/null || true
+            sleep 0.2
+            kill -9 "$old_pid" 2>/dev/null || true
+        fi
+        rm -f "$OLD_PID_FILE"
+    fi
+    pkill -f "ncm_udhcpd.conf" 2>/dev/null || true
+    rm -f "$OLD_UDHCPD_CONF" "$OLD_LEASE_FILE"
+    for table in filter nat mangle; do
+        for chain in INPUT FORWARD POSTROUTING PREROUTING; do
+            iptables -w 2 -t "$table" -S "$chain" 2>/dev/null | grep "$TAG" | while read -r rule; do
+                del_rule=$(printf '%s' "$rule" | sed 's/^-A /-D /')
+                eval "iptables -w 2 -t $table $del_rule" 2>/dev/null || true
+            done
+        done
+    done
+    ip rule del priority 20990 2>/dev/null || true
+    ip rule del priority 10990 2>/dev/null || true
+    ip rule del priority 10991 2>/dev/null || true
+}
+
+tune_ncm_link() {
+    ncm_if="$1"
+    [ -d "/sys/class/net/$ncm_if" ] || return 1
+    # Never flush IP addresses — Android Tethering owns DHCP/IP/NAT/BPF offload!
+    ip link set dev "$ncm_if" txqueuelen 2000 2>/dev/null || true
+    for q in /sys/class/net/"$ncm_if"/queues/rx-*/rps_cpus; do
+        [ -w "$q" ] && echo 0 > "$q" 2>/dev/null || true
+    done
+    if [ -x "$TC_BIN" ]; then
+        cur_q=$("$TC_BIN" qdisc show dev "$ncm_if" 2>/dev/null)
+        case "$cur_q" in
+            *"qdisc fq_codel "*"target 3ms"*) ;;
+            *) "$TC_BIN" qdisc replace dev "$ncm_if" root fq_codel limit 1024 target 3ms interval 30ms quantum 1514 ecn 2>/dev/null || true ;;
+        esac
+    fi
+}
+
+ensure_native_tether() {
+    ncm_if="$1"
+    # Clean up any leftover legacy custom udhcpd / GNM_NCM rules first
+    cleanup_legacy_ncm_net
+
+    # Always ensure IPv4 forwarding is enabled
+    sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true
+
+    # Ask Android's native Tethering service to own the interface.
+    # If Android reports TetheredState yet the interface lost its IPv4, cycle untether -> tether cleanly.
+    cur_ip=$(ip -4 addr show dev "$ncm_if" 2>/dev/null | awk '/inet /{print $2}' | head -n 1)
+    if is_android_tethered "$ncm_if" && [ -z "$cur_ip" ]; then
+        tether_ctl untether "$ncm_if" >/dev/null 2>&1 || true
+        sleep 1
+    fi
+    if ! is_android_tethered "$ncm_if"; then
+        out=$(tether_ctl tether "$ncm_if" || true)
+        log_ncm "Requested native Android tether on $ncm_if: $(printf '%s' "$out" | tr '\n' ' ')"
+    fi
+
+    # Wait up to 8s for TetheredState + IPv4 address
+    w=0
+    ip_addr=""
+    while [ "$w" -lt 16 ]; do
+        ip_addr=$(ip -4 addr show dev "$ncm_if" 2>/dev/null | awk '/inet /{print $2}' | head -n 1)
+        if is_android_tethered "$ncm_if" && [ -n "$ip_addr" ]; then
+            break
+        fi
+        sleep 0.5
+        w=$((w + 1))
+    done
+
+    if [ -z "$ip_addr" ]; then
+        log_ncm "WARN: $ncm_if has no IPv4 yet after native tether request"
+        return 1
+    fi
+
+    tune_ncm_link "$ncm_if"
+    up_if=$(get_upstream_iface)
+    isp_dns=$(get_isp_ipv4_dns "$up_if")
+    printf '%s\n' "$ncm_if" > "$IFACE_FILE"
+    printf '%s\n' "$up_if" > "$UP_FILE"
+    printf '%s\n' "$isp_dns" > "$DNS_FILE"
+    return 0
+}
+
+restore_rndis_gadget() {
+    log_ncm "Restoring stock RNDIS+ADB gadget"
+    cleanup_legacy_ncm_net
+    rm -f "$FLAG_FILE" "$IFACE_FILE" "$UP_FILE" "$DNS_FILE"
+
+    cur_if=$(get_ncm_iface || true)
+    if [ -n "$cur_if" ] && is_android_tethered "$cur_if"; then
+        tether_ctl untether "$cur_if" >/dev/null 2>&1 || true
+    fi
+
+    echo "none" > "$GADGET/UDC" 2>/dev/null || echo "" > "$GADGET/UDC" 2>/dev/null || true
+    sleep 0.5
+    rm -f "$CFG"/f[0-9]* 2>/dev/null || true
+    echo "$STOCK_VID" > "$GADGET/idVendor" 2>/dev/null || true
+    echo "$STOCK_PID" > "$GADGET/idProduct" 2>/dev/null || true
+    echo 0x00 > "$GADGET/bDeviceClass" 2>/dev/null || true
+    echo 0x00 > "$GADGET/bDeviceSubClass" 2>/dev/null || true
+    echo 0x00 > "$GADGET/bDeviceProtocol" 2>/dev/null || true
+    [ -w "$GADGET/os_desc/use" ] && echo 1 > "$GADGET/os_desc/use" 2>/dev/null || true
+    echo "rndis_adb" > "$CFG/strings/0x409/configuration" 2>/dev/null || true
+
+    svc usb setFunctions rndis 2>/dev/null || true
+    sleep 1
+    setprop sys.usb.config rndis,adb 2>/dev/null || true
+
+    i=0
+    while [ "$i" -lt 6 ]; do
+        cur_udc=$(cat "$GADGET/UDC" 2>/dev/null)
+        [ -n "$cur_udc" ] && [ -d /sys/class/net/rndis0 ] && break
+        sleep 0.5
+        i=$((i + 1))
+    done
+    if [ ! -d /sys/class/net/rndis0 ] && [ -d "$RNDIS_FUNC" ] && [ -d "$ADB_FUNC" ]; then
+        rm -f "$CFG"/f[0-9]* 2>/dev/null || true
+        ln -s "$RNDIS_FUNC" "$CFG/f1" 2>/dev/null || true
+        ln -s "$ADB_FUNC" "$CFG/f2" 2>/dev/null || true
+        echo "$UDC_NAME" > "$GADGET/UDC" 2>/dev/null || true
+    fi
+
+    if [ -d /sys/class/net/rndis0 ]; then
+        tether_ctl tether rndis0 >/dev/null 2>&1 || true
+    fi
+}
+
+lock_acquire() {
+    if [ -f "$LOCK_FILE" ]; then
+        lpid=$(cat "$LOCK_FILE" 2>/dev/null | tr -dc '0-9')
+        if [ -n "$lpid" ] && kill -0 "$lpid" 2>/dev/null; then
+            return 1
+        fi
+    fi
+    echo "$$" > "$LOCK_FILE" 2>/dev/null || true
+    return 0
+}
+
+lock_release() {
+    rm -f "$LOCK_FILE" 2>/dev/null || true
+}
+
+cmd_enable() {
+    lock_acquire || { echo "ERROR|USB NCM switch is already in progress."; exit 1; }
+    trap 'lock_release' EXIT INT TERM
+    if ! zcat /proc/config.gz 2>/dev/null | grep -q '^CONFIG_USB_F_NCM=y'; then
+        echo "ERROR|Kernel missing CONFIG_USB_F_NCM=y."
+        exit 2
+    fi
+    if [ -e /data/adb/galaxy_net_master_usb_dac.state ] || [ -e /data/local/tmp/galaxy_net_master_usb_boot_media.state ]; then
+        echo "ERROR|USB DAC or boot-media session owns the USB gadget."
+        exit 3
+    fi
+
+    log_ncm "Enabling USB CDC-NCM + ADB mode (native Android Tethering)"
+    cleanup_legacy_ncm_net
+
+    if [ -d /sys/class/net/rndis0 ]; then
+        tether_ctl untether rndis0 >/dev/null 2>&1 || true
+    fi
+
+    # Keep wireless ADB backup reachable during USB re-enumeration
+    [ -z "$(getprop service.adb.tcp.port 2>/dev/null)" ] && setprop service.adb.tcp.port 5555 2>/dev/null || true
+
+    # Set NCM flag BEFORE binding UDC so service.sh never races with us
+    printf '1\n' > "$FLAG_FILE"
+
+    # If already on ncm.gs0 and interface exists, just ensure native Android tether + tuning
+    if [ "$(get_active_f1)" = "ncm.gs0" ]; then
+        ncm_if=$(get_ncm_iface || true)
+        if [ -n "$ncm_if" ]; then
+            if ensure_native_tether "$ncm_if"; then
+                ip_addr=$(ip -4 addr show dev "$ncm_if" 2>/dev/null | awk '/inet /{print $2}' | head -n 1)
+                up_if=$(get_upstream_iface)
+                isp_dns=$(get_isp_ipv4_dns "$up_if")
+                adb_ok=0
+                has_adb_link && adb_ok=1
+                echo "OK|NCM active on $ncm_if ($ip_addr) · Native Android DHCP/DNS/NAT/BPF · Upstream ${up_if:-none}${isp_dns:+ · ISP DNS $isp_dns} · ADB=${adb_ok}"
+                return 0
+            fi
+        fi
+    fi
+
+    mkdir -p "$NCM_FUNC" 2>/dev/null || {
+        echo "ERROR|Failed to create $NCM_FUNC."
+        exit 4
+    }
+    [ -w "$NCM_FUNC/qmult" ] && echo 4 > "$NCM_FUNC/qmult" 2>/dev/null || true
+    [ -w "$NCM_FUNC/dev_addr" ] && echo "$NCM_DEV_MAC" > "$NCM_FUNC/dev_addr" 2>/dev/null || true
+    [ -w "$NCM_FUNC/host_addr" ] && echo "$NCM_HOST_MAC" > "$NCM_FUNC/host_addr" 2>/dev/null || true
+
+    echo "none" > "$GADGET/UDC" 2>/dev/null || echo "" > "$GADGET/UDC" 2>/dev/null || true
+    w=0
+    while [ "$w" -lt 10 ]; do
+        cur_udc=$(cat "$GADGET/UDC" 2>/dev/null | tr -d '\r\n ')
+        [ -z "$cur_udc" ] && break
+        echo "" > "$GADGET/UDC" 2>/dev/null || true
+        sleep 0.2
+        w=$((w + 1))
+    done
+    for f in "$CFG"/f[0-9]*; do
+        [ -L "$f" ] || [ -e "$f" ] || continue
+        rm "$f" 2>/dev/null || log_ncm "WARN: rm $f failed"
+    done
+
+    [ -w "$GADGET/os_desc/use" ] && echo 0 > "$GADGET/os_desc/use" 2>/dev/null || true
+    echo "$NCM_VID" > "$GADGET/idVendor" 2>/dev/null || true
+    echo "$NCM_PID" > "$GADGET/idProduct" 2>/dev/null || true
+    sleep 0.1
+    echo "$NCM_PID" > "$GADGET/idProduct" 2>/dev/null || true
+    echo 0xEF > "$GADGET/bDeviceClass" 2>/dev/null || true
+    echo 0x02 > "$GADGET/bDeviceSubClass" 2>/dev/null || true
+    echo 0x01 > "$GADGET/bDeviceProtocol" 2>/dev/null || true
+    echo "ncm_adb" > "$CFG/strings/0x409/configuration" 2>/dev/null || true
+
+    rm -f "$CFG/f1" "$CFG/f2" 2>/dev/null || true
+    ln_err=$(ln -s "$NCM_FUNC" "$CFG/f1" 2>&1) || {
+        log_ncm "ERROR: failed linking ncm.gs0: $ln_err"
+        restore_rndis_gadget
+        echo "ERROR|Failed linking ncm.gs0 ($ln_err) — rolled back to RNDIS+ADB."
+        exit 5
+    }
+    if [ -d "$ADB_FUNC" ]; then
+        ln -s "$ADB_FUNC" "$CFG/f2" 2>/dev/null || log_ncm "WARN: failed linking ffs.adb"
+    fi
+
+    udc_err=$(echo "$UDC_NAME" > "$GADGET/UDC" 2>&1) || {
+        log_ncm "ERROR: UDC bind failed for $UDC_NAME: $udc_err"
+        restore_rndis_gadget
+        echo "ERROR|UDC bind failed ($udc_err) — rolled back to RNDIS+ADB."
+        exit 6
+    }
+
+    i=0
+    ncm_if=""
+    while [ "$i" -lt 16 ]; do
+        ncm_if=$(get_ncm_iface || true)
+        [ -n "$ncm_if" ] && break
+        sleep 0.5
+        i=$((i + 1))
+    done
+
+    if [ -z "$ncm_if" ]; then
+        log_ncm "ERROR: NCM interface never appeared after UDC bind"
+        restore_rndis_gadget
+        echo "ERROR|NCM net interface did not appear — rolled back to RNDIS+ADB."
+        exit 7
+    fi
+
+    if ! ensure_native_tether "$ncm_if"; then
+        log_ncm "ERROR: native Android tethering failed on $ncm_if"
+        restore_rndis_gadget
+        echo "ERROR|Native Android tethering failed on $ncm_if — rolled back to RNDIS+ADB."
+        exit 8
+    fi
+
+    ip_addr=$(ip -4 addr show dev "$ncm_if" 2>/dev/null | awk '/inet /{print $2}' | head -n 1)
+    up_if=$(get_upstream_iface)
+    isp_dns=$(get_isp_ipv4_dns "$up_if")
+    adb_ok=0
+    has_adb_link && adb_ok=1
+    log_ncm "SUCCESS: NCM active iface=$ncm_if ip=$ip_addr upstream=$up_if isp_dns=$isp_dns adb_link=$adb_ok"
+    echo "OK|NCM active on $ncm_if ($ip_addr) · Native Android DHCP/DNS/NAT/BPF · Upstream ${up_if:-none}${isp_dns:+ · ISP DNS $isp_dns} · ADB=${adb_ok}"
+}
+
+cmd_reconcile() {
+    [ "$(cat "$FLAG_FILE" 2>/dev/null)" = "1" ] || return 0
+    if [ -f "$LOCK_FILE" ]; then
+        lpid=$(cat "$LOCK_FILE" 2>/dev/null | tr -dc '0-9')
+        [ -n "$lpid" ] && kill -0 "$lpid" 2>/dev/null && return 0
+    fi
+    f1=$(get_active_f1)
+    if [ "$f1" != "ncm.gs0" ]; then
+        cmd_enable >/dev/null 2>&1 || true
+        return 0
+    fi
+    ncm_if=$(get_ncm_iface || true)
+    [ -n "$ncm_if" ] || return 0
+    # Remove legacy custom udhcpd / GNM_NCM rules if an older version left them behind
+    if [ -f "$OLD_PID_FILE" ] || iptables -w 2 -t nat -S POSTROUTING 2>/dev/null | grep -q "$TAG"; then
+        log_ncm "Migrating $ncm_if off legacy udhcpd/GNM_NCM to native Android Tethering"
+        cleanup_legacy_ncm_net
+        tether_ctl untether "$ncm_if" >/dev/null 2>&1 || true
+        sleep 0.5
+        ensure_native_tether "$ncm_if" >/dev/null 2>&1 || true
+        return 0
+    fi
+    cur_ip=$(ip -4 addr show dev "$ncm_if" 2>/dev/null | awk '/inet /{print $2}' | head -n 1)
+    if [ -z "$cur_ip" ] || ! is_android_tethered "$ncm_if"; then
+        log_ncm "Reconciling native NCM tether on $ncm_if (ip=$cur_ip)"
+        ensure_native_tether "$ncm_if" >/dev/null 2>&1 || true
+    else
+        tune_ncm_link "$ncm_if"
+    fi
+}
+
+cmd_status() {
+    emit() { printf '%s=%s\n' "$1" "$2"; }
+    f1=$(get_active_f1)
+    f2=""
+    for lnk in "$CFG"/f[0-9]*; do
+        tgt=$(readlink "$lnk" 2>/dev/null | sed 's|.*/||')
+        [ "$tgt" = "ffs.adb" ] && f2="ffs.adb"
+    done
+    [ -z "$f2" ] && f2=$(readlink "$CFG/f2" 2>/dev/null | sed 's|.*/||')
+    mode="OTHER"
+    case "$f1" in
+        ncm.gs0) mode="NCM" ;;
+        rndis.gs4) mode="RNDIS" ;;
+    esac
+    ncm_comp=0
+    zcat /proc/config.gz 2>/dev/null | grep -q '^CONFIG_USB_F_NCM=y' && \
+    zcat /proc/config.gz 2>/dev/null | grep -q '^CONFIG_USB_CONFIGFS_NCM=y' && ncm_comp=1
+    iface=""
+    if [ "$mode" = "NCM" ]; then
+        iface=$(get_ncm_iface || true)
+    elif [ -d /sys/class/net/rndis0 ]; then
+        iface="rndis0"
+    fi
+    ip_addr=""
+    oper="down"
+    [ -n "$iface" ] && ip_addr=$(ip -4 addr show dev "$iface" 2>/dev/null | awk '/inet /{print $2}' | head -n 1)
+    [ -n "$iface" ] && oper=$(cat "/sys/class/net/$iface/operstate" 2>/dev/null || echo down)
+    adb_on=0
+    has_adb_link && pidof adbd >/dev/null 2>&1 && adb_on=1
+    dhcp_on=0
+    if [ -n "$iface" ] && is_android_tethered "$iface" && [ -n "$ip_addr" ]; then
+        dhcp_on=1
+    elif pidof dnsmasq >/dev/null 2>&1 && [ -n "$ip_addr" ]; then
+        dhcp_on=1
+    fi
+    up_if=$(get_upstream_iface)
+    nat_on=0
+    if iptables -w 2 -t nat -S tetherctrl_nat_POSTROUTING 2>/dev/null | grep -q 'MASQUERADE'; then
+        nat_on=1
+    elif iptables -w 2 -t nat -S POSTROUTING 2>/dev/null | grep -qE 'MASQUERADE|tetherctrl_nat_POSTROUTING'; then
+        nat_on=1
+    fi
+    dns_now=""
+    gw_ip=${ip_addr%%/*}
+    isp_dns=$(get_isp_ipv4_dns "$up_if")
+    if [ -n "$gw_ip" ] && [ -n "$isp_dns" ]; then
+        dns_now="$gw_ip (proxy → $isp_dns)"
+    elif [ -n "$gw_ip" ]; then
+        dns_now="$gw_ip (proxy)"
+    else
+        dns_now="$isp_dns"
+    fi
+    persist=0
+    [ "$(cat "$FLAG_FILE" 2>/dev/null)" = "1" ] && persist=1
+
+    emit mode "$mode"
+    emit f1 "$f1"
+    emit f2 "$f2"
+    emit ncm_compiled "$ncm_comp"
+    emit iface "$iface"
+    emit ip_addr "$ip_addr"
+    emit oper "$oper"
+    emit adb_on "$adb_on"
+    emit dhcp_on "$dhcp_on"
+    emit nat_on "$nat_on"
+    emit upstream "$up_if"
+    emit dns "$dns_now"
+    emit persist "$persist"
+    emit vid_pid "$(cat "$GADGET/idVendor" 2>/dev/null):$(cat "$GADGET/idProduct" 2>/dev/null)"
+}
+
+case "${1:-status}" in
+    enable) cmd_enable ;;
+    disable) restore_rndis_gadget; echo "OK|Restored stock RNDIS+ADB mode." ;;
+    reconcile) cmd_reconcile ;;
+    status) cmd_status ;;
+    *) echo "Usage: $0 {status|enable|disable|reconcile}"; exit 1 ;;
+esac

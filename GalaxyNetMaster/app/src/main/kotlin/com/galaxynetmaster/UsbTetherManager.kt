@@ -5,13 +5,69 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicBoolean
 
+data class UsbNcmStatus(
+    val mode: String = "RNDIS",
+    val f1: String = "",
+    val f2: String = "",
+    val ncmCompiled: Boolean = false,
+    val iface: String = "",
+    val ipAddr: String = "",
+    val operState: String = "down",
+    val adbOn: Boolean = false,
+    val dhcpOn: Boolean = false,
+    val natOn: Boolean = false,
+    val upstream: String = "",
+    val dns: String = "",
+    val persistEnabled: Boolean = false,
+    val vidPid: String = ""
+)
+
 object UsbTetherManager {
     private const val PREFS_NAME = "galaxy_suite_prefs"
     private const val PREF_AUTO_USB_TETHER = "pref_auto_usb_tether"
     private const val AUTO_TETHER_FLAG = "/data/adb/galaxy_suite_companion/auto_usb_tether"
     private const val HELPER_SOURCE = "/data/adb/modules/galaxy_suite_companion/system/bin/tethering_iface_ctl.jar"
+    private const val NCM_CTL = "/data/adb/modules/galaxy_suite_companion/system/bin/gnm_usb_ncm_ctl.sh"
     const val USB_STATE_ACTION = "android.hardware.usb.action.USB_STATE"
     private val startInProgress = AtomicBoolean(false)
+
+    suspend fun getNcmStatus(): UsbNcmStatus = withContext(Dispatchers.IO) {
+        val raw = RootShell.run("[ -x '$NCM_CTL' ] && sh '$NCM_CTL' status || echo 'mode=RNDIS'").stdout
+        val m = raw.lineSequence().mapNotNull { line ->
+            val i = line.indexOf('=')
+            if (i <= 0) null else line.substring(0, i).trim() to line.substring(i + 1).trim()
+        }.toMap()
+        UsbNcmStatus(
+            mode = m["mode"].orEmpty().ifBlank { "RNDIS" },
+            f1 = m["f1"].orEmpty(),
+            f2 = m["f2"].orEmpty(),
+            ncmCompiled = m["ncm_compiled"] == "1",
+            iface = m["iface"].orEmpty(),
+            ipAddr = m["ip_addr"].orEmpty(),
+            operState = m["oper"].orEmpty().ifBlank { "down" },
+            adbOn = m["adb_on"] == "1",
+            dhcpOn = m["dhcp_on"] == "1",
+            natOn = m["nat_on"] == "1",
+            upstream = m["upstream"].orEmpty(),
+            dns = m["dns"].orEmpty(),
+            persistEnabled = m["persist"] == "1",
+            vidPid = m["vid_pid"].orEmpty()
+        )
+    }
+
+    suspend fun setNcmMode(enable: Boolean): String = withContext(Dispatchers.IO) {
+        val action = if (enable) "enable" else "disable"
+        val res = RootShell.run(
+            "[ -x '$NCM_CTL' ] || { echo 'ERROR|gnm_usb_ncm_ctl.sh missing. Update Galaxy Suite Companion.'; exit 2; }; sh '$NCM_CTL' $action",
+            timeoutSecs = 35
+        )
+        val out = res.output.ifBlank { res.stderr }
+        when {
+            out.contains("OK|") -> out.substringAfter("OK|").substringBefore('\n').trim()
+            out.contains("ERROR|") -> out.substringAfter("ERROR|").substringBefore('\n').trim()
+            else -> out.ifBlank { "USB NCM switch returned exit ${res.exitCode}." }
+        }
+    }
 
     fun isAutoStartEnabled(context: Context): Boolean =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)

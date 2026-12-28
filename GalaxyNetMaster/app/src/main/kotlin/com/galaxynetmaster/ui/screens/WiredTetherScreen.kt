@@ -24,6 +24,7 @@ import com.galaxynetmaster.StealthVectorStatus
 import com.galaxynetmaster.TetherBoostManager
 import com.galaxynetmaster.TetherBoostManager.TetherStatus
 import com.galaxynetmaster.TetherStealthManager
+import com.galaxynetmaster.UsbNcmStatus
 import com.galaxynetmaster.UsbTetherManager
 import com.galaxynetmaster.WifiTurboManager
 import com.galaxynetmaster.WifiTurboStatus
@@ -51,6 +52,8 @@ fun WiredTetherScreen() {
     var optimizingWire by remember { mutableStateOf(false) }
     var bootPersistEnabled by remember { mutableStateOf(false) }
     var autoUsbTetherEnabled by remember { mutableStateOf(UsbTetherManager.isAutoStartEnabled(context)) }
+    var ncmStatus by remember { mutableStateOf(UsbNcmStatus()) }
+    var ncmSwitching by remember { mutableStateOf(false) }
 
     // Optimizer status & log
     var optimizerStatus by remember { mutableStateOf("") }
@@ -68,6 +71,7 @@ fun WiredTetherScreen() {
             stealthStatus = TetherStealthManager.getStatus()
             bootPersistEnabled = TetherBoostManager.isBootPersistEnabled()
             autoUsbTetherEnabled = UsbTetherManager.isAutoStartEnabled(context)
+            ncmStatus = UsbTetherManager.getNcmStatus()
             optimizerStatus = TetherBoostManager.getSpeedOptimizerStatus()
             selectedTtl = if (stealthStatus.targetTtl in listOf(64, 65)) stealthStatus.targetTtl else 64
             loading = false
@@ -267,6 +271,69 @@ fun WiredTetherScreen() {
                         modifier = Modifier.padding(10.dp)
                     )
                 }
+            }
+        }
+
+        // 1b. USB Protocol Switcher: RNDIS ↔ CDC-NCM (Internet + DHCP + ISP DNS + ADB)
+        SectionCard(
+            title = "USB Protocol: RNDIS ↔ CDC-NCM",
+            icon = Icons.Filled.SwapHoriz,
+            subtitle = "Replace legacy RNDIS with modern USB CDC-NCM (Windows 11 usbncm.inf) keeping ADB, DHCP & Internet",
+            badge = {
+                StatusPill(
+                    label = if (ncmStatus.mode == "NCM") "NCM ACTIVE" else ncmStatus.mode,
+                    active = ncmStatus.mode == "NCM",
+                    activeColor = AccentCyan
+                )
+            }
+        ) {
+            InfoRow("Active Gadget", "${ncmStatus.f1.ifBlank { "none" }} + ${ncmStatus.f2.ifBlank { "none" }} (${ncmStatus.vidPid.ifBlank { "n/a" }})")
+            InfoRow("Interface & IP", "${ncmStatus.iface.ifBlank { "none" }} (${ncmStatus.operState}) · ${ncmStatus.ipAddr.ifBlank { "unassigned" }}")
+            InfoRow(
+                "Services",
+                "ADB=${if (ncmStatus.adbOn) "ON" else "OFF"} · DHCP=${if (ncmStatus.dhcpOn) "ON" else "OFF"} · NAT=${if (ncmStatus.natOn) "ON" else "OFF"} · Up=${ncmStatus.upstream.ifBlank { "none" }}"
+            )
+            if (ncmStatus.dns.isNotBlank()) {
+                InfoRow("DNS", ncmStatus.dns)
+            }
+            Spacer(Modifier.height(6.dp))
+            Text(
+                "NCM binds ncm.gs0 + ffs.adb with Google CDC-NCM ID (18d1:4eec), uses Android's native Tethering service (DHCP, DNS proxy to live ISP DNS, NAT, IPv6 SLAAC & BPF offload), applies low-jitter fq_codel + RPS=0, and auto-rolls back to RNDIS if setup fails. USB ADB briefly re-enumerates during switch.",
+                style = MaterialTheme.typography.labelSmall,
+                color = TextSecondary
+            )
+            Spacer(Modifier.height(10.dp))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                ActionButton(
+                    text = if (ncmStatus.mode == "NCM") "Re-apply NCM" else "Switch to NCM",
+                    onClick = {
+                        coroutineScope.launch {
+                            ncmSwitching = true
+                            actionMsg = UsbTetherManager.setNcmMode(true)
+                            refresh()
+                            ncmSwitching = false
+                        }
+                    },
+                    modifier = Modifier.weight(1f),
+                    enabled = !ncmSwitching && ncmStatus.ncmCompiled,
+                    isLoading = ncmSwitching && ncmStatus.mode != "NCM",
+                    icon = Icons.Filled.Usb,
+                    containerColor = AccentCyan
+                )
+                LoadingOutlinedButton(
+                    text = "Restore RNDIS",
+                    onClick = {
+                        coroutineScope.launch {
+                            ncmSwitching = true
+                            actionMsg = UsbTetherManager.setNcmMode(false)
+                            refresh()
+                            ncmSwitching = false
+                        }
+                    },
+                    modifier = Modifier.weight(1f),
+                    isLoading = ncmSwitching && ncmStatus.mode == "NCM",
+                    icon = Icons.Filled.Restore
+                )
             }
         }
 

@@ -1154,7 +1154,7 @@ fix_usbeth() {
         echo "Renamed $dev -> $target" >> "$LOG"
     done
 }
-fix_usbeth
+[ "$(cat "$ETH_STATE/usb_ncm_mode" 2>/dev/null)" = "1" ] || fix_usbeth
 
 setup_eth0_tether() {
     if [ -f "$ETH_STATE/bridge_owner" ] || [ -f "$ETH_STATE/bridge_active" ]; then
@@ -1540,7 +1540,7 @@ reconcile_cdrx_keepawake() {
     echo $! > "$pid_file"
 }
 
-setup_eth0_tether
+[ "$(cat "$ETH_STATE/usb_ncm_mode" 2>/dev/null)" = "1" ] || setup_eth0_tether
 
 if [ -x "$MODDIR/startup_scripts.sh" ]; then
     sh "$MODDIR/startup_scripts.sh" apply >> "$LOG" 2>&1
@@ -1620,8 +1620,12 @@ fi
         if [ -x "$BRIDGE_CTL" ]; then
             sh "$BRIDGE_CTL" reconcile >> "$LOG" 2>&1
         fi
-        fix_usbeth
-        setup_eth0_tether
+        NCM_CTL="$MODDIR/system/bin/gnm_usb_ncm_ctl.sh"
+        if [ -x "$NCM_CTL" ] && [ "$(cat "$ETH_STATE/usb_ncm_mode" 2>/dev/null)" = "1" ]; then
+            sh "$NCM_CTL" reconcile >> "$LOG" 2>&1
+        fi
+        [ "$(cat "$ETH_STATE/usb_ncm_mode" 2>/dev/null)" = "1" ] || fix_usbeth
+        [ "$(cat "$ETH_STATE/usb_ncm_mode" 2>/dev/null)" = "1" ] || setup_eth0_tether
         apply_saved_network_overrides
 reconcile_cdrx_keepawake
         setup_adb_network
@@ -1647,6 +1651,16 @@ auto_usb_tether_boot() {
        [ -d /sys/class/net/eth0 ] && [ "$(cat /sys/class/net/eth0/carrier 2>/dev/null)" = "1" ]; then
         echo "Auto-USB-tether skipped: active USB-Ethernet link detected" >> "$LOG"
         return 0
+    fi
+
+    if [ "$(cat "$ETH_STATE/usb_ncm_mode" 2>/dev/null)" = "1" ]; then
+        NCM_CTL="$MODDIR/system/bin/gnm_usb_ncm_ctl.sh"
+        if [ -x "$NCM_CTL" ]; then
+            sleep 5
+            echo "Auto-USB-tether: starting USB CDC-NCM+ADB mode" >> "$LOG"
+            sh "$NCM_CTL" enable >> "$LOG" 2>&1 || true
+            return 0
+        fi
     fi
 
     sleep 5
