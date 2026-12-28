@@ -33,6 +33,7 @@
 #define MBIM_OPEN_DONE            0x80000001U
 #define MBIM_CLOSE_DONE           0x80000002U
 #define MBIM_COMMAND_DONE         0x80000003U
+#define MBIM_INDICATE_STATUS_MSG  0x80000007U
 
 /* MBIM Status Codes */
 #define MBIM_STATUS_SUCCESS           0U
@@ -418,6 +419,26 @@ static void send_cmd_done(int fd, uint32_t tid, const uint8_t *uuid, uint32_t ci
 	send_msg(fd, rsp, total);
 }
 
+static void send_indicate(int fd, const uint8_t *uuid, uint32_t cid,
+                          const uint8_t *info, uint32_t info_len) {
+	uint8_t rsp[MBIM_MAX_MSG];
+	uint32_t total = 44 + info_len;
+	if (total > sizeof(rsp)) total = sizeof(rsp), info_len = sizeof(rsp) - 44;
+	memset(rsp, 0, total);
+	put32(rsp + 0, MBIM_INDICATE_STATUS_MSG);
+	put32(rsp + 4, total);
+	put32(rsp + 8, 0); /* unsolicited */
+	put32(rsp + 12, 1);
+	put32(rsp + 16, 0);
+	memcpy(rsp + 20, uuid, 16);
+	put32(rsp + 36, cid);
+	put32(rsp + 40, info_len);
+	if (info_len > 0 && info) memcpy(rsp + 44, info, info_len);
+	send_msg(fd, rsp, total);
+}
+
+static void send_sms_status_indications(int fd);
+
 static uint32_t build_provider_struct(uint8_t *base, const char *plmn, uint32_t state,
                                       const char *name, uint32_t rssi) {
 	uint32_t rel = 32;
@@ -692,6 +713,9 @@ static void handle_basic_connect(int fd, uint32_t tid, uint32_t cid,
 	}
 	case CID_SUBSCRIBER_READY: {
 		uint32_t slot = (in_len >= 4) ? get32(in) : 0;
+		uint32_t out_slot = (slot == 0xFFFFFFFFU) ? g_active_slot : slot;
+		const char *imsi  = (out_slot == 1) ? "405858000000002" : "404960000000002";
+		const char *iccid = (out_slot == 1) ? "89918500000000000002" : "89919600000000000002";
 		fprintf(stderr, "gnm_mbimd: READY in_len=%u slot=0x%08x ext=0x%04x\n", in_len, slot, g_ext_ver);
 		if (g_ext_ver >= 0x0400) {
 			/* MBIM_SUBSCRIBER_READY_INFO_EX4 (Table 4.18.3-3):
@@ -704,12 +728,11 @@ static void handle_basic_connect(int fd, uint32_t tid, uint32_t cid,
 			 *  32..35  SlotId       (0)
 			 *  36..39  SlotState    (5 = MBIM_MS_UICCSLOT_STATE Active)
 			 */
-			uint32_t out_slot = (slot == 0xFFFFFFFFU) ? 0U : slot;
 			uint32_t cur = 40;
 			put32(info + 0, 1);
 			put32(info + 4, 0x06);
-			write_pair(info, 8, &cur, "404960000000001");
-			write_pair(info, 16, &cur, "89919600000000000001");
+			write_pair(info, 8, &cur, imsi);
+			write_pair(info, 16, &cur, iccid);
 			put32(info + 24, 0);
 			put32(info + 28, 0);
 			put32(info + 32, out_slot);
@@ -720,16 +743,16 @@ static void handle_basic_connect(int fd, uint32_t tid, uint32_t cid,
 			uint32_t cur = 32;
 			put32(info + 0, 1);
 			put32(info + 4, 0x06);
-			write_pair(info, 8, &cur, "404960000000001");
-			write_pair(info, 16, &cur, "89919600000000000001");
+			write_pair(info, 8, &cur, imsi);
+			write_pair(info, 16, &cur, iccid);
 			put32(info + 24, 0);
 			put32(info + 28, 0);
 			send_cmd_done(fd, tid, UUID_BASIC_CONNECT, cid, MBIM_STATUS_SUCCESS, info, cur);
 		} else {
 			uint32_t cur = 28;
 			put32(info + 0, 1);
-			write_pair(info, 4, &cur, "404960000000001");
-			write_pair(info, 12, &cur, "89919600000000000001");
+			write_pair(info, 4, &cur, imsi);
+			write_pair(info, 12, &cur, iccid);
 			put32(info + 20, 0); put32(info + 24, 0);
 			send_cmd_done(fd, tid, UUID_BASIC_CONNECT, cid, MBIM_STATUS_SUCCESS, info, cur);
 		}
@@ -913,6 +936,7 @@ static void handle_basic_connect(int fd, uint32_t tid, uint32_t cid,
 		} else {
 			send_cmd_done(fd, tid, UUID_BASIC_CONNECT, cid, MBIM_STATUS_SUCCESS, info, 36);
 		}
+		if (g_connected) send_sms_status_indications(fd);
 		break;
 	}
 	case CID_PROVISIONED_CONTEXTS: {
@@ -1494,6 +1518,31 @@ static int run_android_sms_send(const char *dest, const char *body) {
 		jar, dest, body_hex);
 	rc = system(cmd);
 	return (rc == 0) ? 0 : rc;
+}
+
+static void send_sms_status_indications(int fd) {
+	uint8_t info[128];
+	refresh_sms_inbox();
+
+	/* Unsolicited SMS_CONFIGURATION (keeps Ready to send SMS = Yes & SMSC populated) */
+	memset(info, 0, sizeof(info));
+	uint32_t cur = 24;
+	put32(info + 0, 1); /* Initialized */
+	put32(info + 4, 0); /* PDU */
+	put32(info + 8, 100);
+	put32(info + 12, 160);
+	write_pair(info, 16, &cur, get_effective_smsc());
+	send_indicate(fd, UUID_SMS, CID_SMS_CONFIGURATION, info, cur);
+
+	/* Unsolicited SMS_STORE_STATUS (clears "Message store full : Unknown" -> No!) */
+	memset(info, 0, sizeof(info));
+	uint32_t has_new = 0, new_id = 0;
+	for (uint32_t i = 0; i < g_sms_count; i++) {
+		if (!g_sms[i].is_read) { has_new = 0x02U; new_id = g_sms[i].id; break; }
+	}
+	put32(info + 0, has_new);
+	put32(info + 4, new_id);
+	send_indicate(fd, UUID_SMS, CID_SMS_STORE_STATUS, info, 8);
 }
 
 static void handle_sms(int fd, uint32_t tid, uint32_t cid, uint32_t cmd_type,
