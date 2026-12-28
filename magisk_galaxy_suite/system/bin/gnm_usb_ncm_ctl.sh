@@ -67,6 +67,21 @@ get_ncm_iface() {
     return 1
 }
 
+ensure_eth0_name() {
+    cur="$1"
+    [ "$cur" = "eth0" ] && { echo "eth0"; return 0; }
+    if [ -n "$cur" ] && [ -d "/sys/class/net/$cur" ] && [ ! -d "/sys/class/net/eth0" ]; then
+        ip link set dev "$cur" down 2>/dev/null || true
+        if ip link set dev "$cur" name eth0 2>/dev/null; then
+            log_ncm "Renamed NCM interface $cur -> eth0 for native Android Tethering"
+            echo "eth0"
+            return 0
+        fi
+    fi
+    [ -d "/sys/class/net/eth0" ] && { echo "eth0"; return 0; }
+    echo "$cur"
+}
+
 get_upstream_iface() {
     for d in $(ls /sys/class/net 2>/dev/null | grep -E '^(rmnet|ccmni)[0-9]+$' | sort); do
         if ip -4 addr show dev "$d" 2>/dev/null | grep -q 'inet '; then
@@ -210,9 +225,12 @@ ensure_native_tether() {
 }
 
 restore_rndis_gadget() {
-    log_ncm "Restoring stock RNDIS+ADB gadget"
+    keep_flag="${1:-0}"
+    log_ncm "Restoring stock RNDIS+ADB gadget (keep_flag=$keep_flag)"
     cleanup_legacy_ncm_net
-    rm -f "$FLAG_FILE" "$IFACE_FILE" "$UP_FILE" "$DNS_FILE"
+    if [ "$keep_flag" != "1" ]; then
+        rm -f "$FLAG_FILE" "$IFACE_FILE" "$UP_FILE" "$DNS_FILE"
+    fi
 
     cur_if=$(get_ncm_iface || true)
     if [ -n "$cur_if" ] && is_android_tethered "$cur_if"; then
@@ -269,6 +287,7 @@ lock_release() {
 }
 
 cmd_enable() {
+    keep_on_fail="${1:-0}"
     lock_acquire || { echo "ERROR|USB NCM switch is already in progress."; exit 1; }
     trap 'lock_release' EXIT INT TERM
     if ! zcat /proc/config.gz 2>/dev/null | grep -q '^CONFIG_USB_F_NCM=y'; then
@@ -293,10 +312,11 @@ cmd_enable() {
     # Set NCM flag BEFORE binding UDC so service.sh never races with us
     printf '1\n' > "$FLAG_FILE"
 
-    # If already on ncm.gs0 and interface exists, just ensure native Android tether + tuning
+    # If already on ncm.gs0 and interface exists, ensure eth0 name + native Android tether + tuning
     if [ "$(get_active_f1)" = "ncm.gs0" ]; then
         ncm_if=$(get_ncm_iface || true)
         if [ -n "$ncm_if" ]; then
+            ncm_if=$(ensure_eth0_name "$ncm_if")
             if ensure_native_tether "$ncm_if"; then
                 ip_addr=$(ip -4 addr show dev "$ncm_if" 2>/dev/null | awk '/inet /{print $2}' | head -n 1)
                 up_if=$(get_upstream_iface)
@@ -344,17 +364,22 @@ cmd_enable() {
     rm -f "$CFG/f1" "$CFG/f2" 2>/dev/null || true
     ln_err=$(ln -s "$NCM_FUNC" "$CFG/f1" 2>&1) || {
         log_ncm "ERROR: failed linking ncm.gs0: $ln_err"
-        restore_rndis_gadget
+        restore_rndis_gadget "$keep_on_fail"
         echo "ERROR|Failed linking ncm.gs0 ($ln_err) — rolled back to RNDIS+ADB."
         exit 5
     }
-    if [ -d "$ADB_FUNC" ]; then
-        ln -s "$ADB_FUNC" "$CFG/f2" 2>/dev/null || log_ncm "WARN: failed linking ffs.adb"
+    if [ -d "$ADB_FUNC" ] && ! has_adb_link; then
+        rm -f "$CFG/f2" 2>/dev/null || true
+        if ! ln -s "$ADB_FUNC" "$CFG/f2" 2>/dev/null; then
+            sleep 0.3
+            rm -f "$CFG/f2" 2>/dev/null || true
+            ln -s "$ADB_FUNC" "$CFG/f2" 2>/dev/null || log_ncm "WARN: failed linking ffs.adb after retry"
+        fi
     fi
 
     udc_err=$(echo "$UDC_NAME" > "$GADGET/UDC" 2>&1) || {
         log_ncm "ERROR: UDC bind failed for $UDC_NAME: $udc_err"
-        restore_rndis_gadget
+        restore_rndis_gadget "$keep_on_fail"
         echo "ERROR|UDC bind failed ($udc_err) — rolled back to RNDIS+ADB."
         exit 6
     }
@@ -370,14 +395,21 @@ cmd_enable() {
 
     if [ -z "$ncm_if" ]; then
         log_ncm "ERROR: NCM interface never appeared after UDC bind"
-        restore_rndis_gadget
+        restore_rndis_gadget "$keep_on_fail"
         echo "ERROR|NCM net interface did not appear — rolled back to RNDIS+ADB."
         exit 7
     fi
 
+    # Android 13 Tethering rejects usb0 (error 1) on SM-M326B; rename usb0 -> eth0 cleanly!
+    ncm_if=$(ensure_eth0_name "$ncm_if")
+
     if ! ensure_native_tether "$ncm_if"; then
-        log_ncm "ERROR: native Android tethering failed on $ncm_if"
-        restore_rndis_gadget
+        log_ncm "ERROR: native Android tethering failed on $ncm_if (keep_on_fail=$keep_on_fail)"
+        if [ "$keep_on_fail" = "1" ]; then
+            echo "ERROR|Transient boot failure on $ncm_if — keeping NCM default flag for retry."
+            exit 8
+        fi
+        restore_rndis_gadget 0
         echo "ERROR|Native Android tethering failed on $ncm_if — rolled back to RNDIS+ADB."
         exit 8
     fi
@@ -393,6 +425,7 @@ cmd_enable() {
 
 cmd_reconcile() {
     [ "$(cat "$FLAG_FILE" 2>/dev/null)" = "1" ] || return 0
+    [ "$(getprop sys.boot_completed 2>/dev/null)" = "1" ] || return 0
     # Never hijack USB while CD-ROM / USB boot-media or USB DAC owns the gadget!
     if [ -e /data/local/tmp/galaxy_net_master_usb_boot_media.state ] || [ -e /data/adb/galaxy_net_master_usb_dac.state ]; then
         return 0
@@ -403,11 +436,13 @@ cmd_reconcile() {
     fi
     f1=$(get_active_f1)
     if [ "$f1" != "ncm.gs0" ]; then
-        cmd_enable >/dev/null 2>&1 || true
+        # Pass keep_on_fail=1 so a transient boot race retries cleanly instead of wiping usb_ncm_mode!
+        cmd_enable 1 >/dev/null 2>&1 || true
         return 0
     fi
     ncm_if=$(get_ncm_iface || true)
     [ -n "$ncm_if" ] || return 0
+    ncm_if=$(ensure_eth0_name "$ncm_if")
     # Remove legacy custom udhcpd / GNM_NCM rules if an older version left them behind
     if [ -f "$OLD_PID_FILE" ] || iptables -w 2 -t nat -S POSTROUTING 2>/dev/null | grep -q "$TAG"; then
         log_ncm "Migrating $ncm_if off legacy udhcpd/GNM_NCM to native Android Tethering"

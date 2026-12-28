@@ -296,9 +296,10 @@ fun WiredTetherScreen() {
             if (ncmStatus.dns.isNotBlank()) {
                 InfoRow("DNS", ncmStatus.dns)
             }
+            InfoRow("Default on Boot", if (ncmStatus.persistEnabled) "CDC-NCM (auto-restored & retried on boot)" else "RNDIS (stock)")
             Spacer(Modifier.height(6.dp))
             Text(
-                "NCM binds ncm.gs0 + ffs.adb with Google CDC-NCM ID (18d1:4eec), uses Android's native Tethering service (DHCP, DNS proxy to live ISP DNS, NAT, IPv6 SLAAC & BPF offload), applies low-jitter fq_codel + RPS=0, and auto-rolls back to RNDIS if setup fails. USB ADB briefly re-enumerates during switch.",
+                "CDC-NCM is the newest, lowest-jitter USB tethering protocol with a built-in Windows 11 driver (UsbNcm.sys) supported by this kernel and USB 2.0 musb-hdrc hardware (ECM/EEM lack Windows inbox drivers; USB4/MBIM aren't supported). Selecting NCM persists across reboots by renaming usb0 → eth0 for Android's native Tethering service and retrying cleanly if boot is still settling.",
                 style = MaterialTheme.typography.labelSmall,
                 color = TextSecondary
             )
