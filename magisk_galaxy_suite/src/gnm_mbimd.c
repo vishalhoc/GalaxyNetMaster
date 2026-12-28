@@ -142,6 +142,12 @@ static char g_baseband[64] = "GNM-MBIM-4.0";
 static uint32_t g_radio_sw = 1;
 static uint32_t g_connected = 0;
 static uint32_t g_reg_mode = 1;
+static uint32_t g_mtu = 1500;
+static uint32_t g_has_ipv6 = 0;
+static uint32_t g_active_ip_type = 1; /* 1=IPv4, 2=IPv6, 3=IPv4v6 */
+static uint32_t g_active_slot = 0;
+static uint8_t g_client_ip6[16] = { 0xfd, 0x00, 0x01, 0x88, 0,0,0,0, 0,0,0,0, 0,0,0, 0x02 };
+static uint8_t g_gw_ip6[16]     = { 0xfd, 0x00, 0x01, 0x88, 0,0,0,0, 0,0,0,0, 0,0,0, 0x01 };
 
 /* MBIMEx version negotiation state */
 static uint16_t g_max_ext_ver = 0x0400; /* Default MBIMEx 4.0 (0x0400 descriptor, full V3/V4 + UICC/ATR) */
@@ -260,7 +266,53 @@ static void refresh_live_state(void) {
 	uint64_t prev_dl = g_dl_bps;
 
 	char tmp[512];
-	read_cmd_line("getprop gsm.network.type 2>/dev/null | cut -d, -f1", tmp, sizeof(tmp));
+	/* Read live mbim0 MTU and IPv6 availability (set by gnm_usb_mbim_ctl.sh) */
+	FILE *mf = fopen("/sys/class/net/mbim0/mtu", "r");
+	if (mf) {
+		int m = 0;
+		if (fscanf(mf, "%d", &m) == 1 && m >= 1280 && m <= 1500) g_mtu = (uint32_t)m;
+		fclose(mf);
+	}
+	read_cmd_line("/system/bin/ip -6 addr show dev mbim0 scope global 2>/dev/null | grep -m1 'inet6 fd00:188::'", tmp, sizeof(tmp));
+	g_has_ipv6 = (tmp[0] != '\0') ? 1U : 0U;
+
+	/* Parse active cellular INTERNET NetworkAgentInfo for accurate Dual-SIM + APN + BW */
+	read_cmd_line("dumpsys connectivity 2>/dev/null | grep 'NetworkAgentInfo{' | grep 'Transports: CELLULAR' | grep 'INTERNET' | grep 'CONNECTED' | head -n 1 | grep -oE 'InterfaceName: [^ ]+|Link(Up|Dn)Bandwidth>=[0-9]+Kbps|mSubId = [0-9]+' | tr '\\n' ' '", tmp, sizeof(tmp));
+	char active_if[24] = "rmnet0";
+	int active_sub = 0;
+	if (tmp[0]) {
+		char *p;
+		if ((p = strstr(tmp, "InterfaceName: ")) != NULL) {
+			size_t k = 0;
+			p += 15;
+			while (*p && *p != ' ' && k < sizeof(active_if) - 1) active_if[k++] = *p++;
+			active_if[k] = '\0';
+		}
+		if ((p = strstr(tmp, "mSubId = ")) != NULL) active_sub = atoi(p + 9);
+		if ((p = strstr(tmp, "LinkDnBandwidth>=")) != NULL) {
+			uint64_t kbps = strtoull(p + 17, NULL, 10);
+			if (kbps > 1000 && kbps < 10000000ULL) g_dl_bps = kbps * 1000ULL;
+		}
+		if ((p = strstr(tmp, "LinkUpBandwidth>=")) != NULL) {
+			uint64_t kbps = strtoull(p + 17, NULL, 10);
+			if (kbps > 500 && kbps < 5000000ULL) g_ul_bps = kbps * 1000ULL;
+		}
+	}
+	if (active_sub > 0) {
+		char scmd[160];
+		snprintf(scmd, sizeof(scmd), "dumpsys isub 2>/dev/null | grep -m1 '{id=%d ' | grep -oE 'simSlotIndex=[0-9]+'", active_sub);
+		read_cmd_line(scmd, tmp, sizeof(tmp));
+		if (strncmp(tmp, "simSlotIndex=", 13) == 0) {
+			int sl = atoi(tmp + 13);
+			if (sl == 0 || sl == 1) g_active_slot = (uint32_t)sl;
+		}
+	}
+	(void)active_if;
+
+	char ncmd[256];
+	snprintf(ncmd, sizeof(ncmd), "getprop gsm.network.type 2>/dev/null | cut -d, -f%u", g_active_slot + 1);
+	read_cmd_line(ncmd, tmp, sizeof(tmp));
+	if (!tmp[0]) read_cmd_line("getprop gsm.network.type 2>/dev/null | cut -d, -f1", tmp, sizeof(tmp));
 	if (strstr(tmp, "NR")) g_active_dc = (g_ext_ver >= 0x0200) ? (DC_LTE | DC_5G_NSA) : (DC_LTE | DC_CUSTOM);
 	else if (strstr(tmp, "LTE")) g_active_dc = DC_LTE;
 	else if (strstr(tmp, "HSPAP") || strstr(tmp, "HSPA")) g_active_dc = DC_HSDPA | DC_HSUPA;
@@ -269,7 +321,9 @@ static void refresh_live_state(void) {
 	else if (strstr(tmp, "GPRS")) g_active_dc = DC_GPRS;
 
 	/* Compact regex extraction avoids any buffer truncation on Samsung's single-line dump */
-	read_cmd_line("dumpsys telephony.registry 2>/dev/null | grep -m1 'CellSignalStrengthLte:' | grep -oE 'rssi=-?[0-9]+|rsrp=-?[0-9]+|rssnr=-?[0-9]+|ssRsrp = -?[0-9]+|ssSinr = -?[0-9]+' | tr '\\n' ' '", tmp, sizeof(tmp));
+	snprintf(ncmd, sizeof(ncmd), "dumpsys telephony.registry 2>/dev/null | grep 'CellSignalStrengthLte:' | sed -n '%up' | grep -oE 'rssi=-?[0-9]+|rsrp=-?[0-9]+|rssnr=-?[0-9]+|ssRsrp = -?[0-9]+|ssSinr = -?[0-9]+' | tr '\\n' ' '", g_active_slot + 1);
+	read_cmd_line(ncmd, tmp, sizeof(tmp));
+	if (!tmp[0]) read_cmd_line("dumpsys telephony.registry 2>/dev/null | grep -m1 'CellSignalStrengthLte:' | grep -oE 'rssi=-?[0-9]+|rsrp=-?[0-9]+|rssnr=-?[0-9]+|ssRsrp = -?[0-9]+|ssSinr = -?[0-9]+' | tr '\\n' ' '", tmp, sizeof(tmp));
 	if (tmp[0]) {
 		char *p;
 		if ((p = strstr(tmp, "rssi=")) != NULL) {
@@ -304,26 +358,13 @@ static void refresh_live_state(void) {
 		}
 	}
 
-	/* Parse live cellular rmnet0 link bandwidth only (compact output, zero truncation) */
-	read_cmd_line("dumpsys connectivity 2>/dev/null | grep -m1 'rmnet0' | grep -oE 'Link(Up|Dn)Bandwidth>=[0-9]+Kbps' | tr '\\n' ' '", tmp, sizeof(tmp));
-	if (tmp[0]) {
-		char *p;
-		if ((p = strstr(tmp, "LinkDnBandwidth>=")) != NULL) {
-			uint64_t kbps = strtoull(p + 17, NULL, 10);
-			if (kbps > 1000 && kbps < 10000000ULL) g_dl_bps = kbps * 1000ULL;
-		}
-		if ((p = strstr(tmp, "LinkUpBandwidth>=")) != NULL) {
-			uint64_t kbps = strtoull(p + 17, NULL, 10);
-			if (kbps > 500 && kbps < 5000000ULL) g_ul_bps = kbps * 1000ULL;
-		}
-	}
 	if (g_has_nr) {
 		if (g_dl_bps < 480000000ULL) g_dl_bps = 480000000ULL;
 		if (g_ul_bps < 480000000ULL) g_ul_bps = 480000000ULL;
 	}
 	if (prev_dc != g_active_dc || prev_nr != g_has_nr || prev_dl != g_dl_bps) {
-		fprintf(stderr, "gnm_mbimd: radio dc=0x%x nr=%u rssi=%u ul=%llu dl=%llu bps\n",
-			g_active_dc, g_has_nr, g_rssi,
+		fprintf(stderr, "gnm_mbimd: radio slot=%u dc=0x%x nr=%u mtu=%u v6=%u rssi=%u ul=%llu dl=%llu bps\n",
+			g_active_slot, g_active_dc, g_has_nr, g_mtu, g_has_ipv6, g_rssi,
 			(unsigned long long)g_ul_bps, (unsigned long long)g_dl_bps);
 	}
 }
@@ -411,7 +452,7 @@ static void handle_basic_connect_ext(int fd, uint32_t tid, uint32_t cid,
 		put32(info + 4, c_off);
 		put32(info + c_off + 0, 1); /* ContextId = 1 */
 		memcpy(info + c_off + 4, UUID_CONTEXT_INTERNET, 16);
-		put32(info + c_off + 20, 1); /* IPType = IPv4 */
+		put32(info + c_off + 20, g_has_ipv6 ? 3U : 1U); /* IPv4v6 when dual-stack enabled, else IPv4 */
 		put32(info + c_off + 24, 1); /* Enable = Enabled */
 		put32(info + c_off + 28, 0); /* Roaming = All */
 		put32(info + c_off + 32, 0); /* MediaType = CellularOnly */
@@ -773,14 +814,22 @@ static void handle_basic_connect(int fd, uint32_t tid, uint32_t cid,
 		uint32_t sess = (in_len >= 4) ? get32(in) : 0;
 		if (cmd_type == 1 && in_len >= 8) {
 			uint32_t act = get32(in + 4);
-			g_connected = (act == 1) ? 1U : 0U;
-			fprintf(stderr, "gnm_mbimd: CONNECT sess=%u act=%u len=%u ext=0x%04x -> %u\n",
-				sess, act, in_len, g_ext_ver, g_connected);
+			uint32_t req_ip = (in_len >= 44) ? get32(in + 40) : 0;
+			if (act == 1) {
+				g_connected = 1U;
+				if (req_ip == 3 && g_has_ipv6) g_active_ip_type = 3U;
+				else if (req_ip == 2 && g_has_ipv6) g_active_ip_type = 2U;
+				else g_active_ip_type = g_has_ipv6 ? 3U : 1U;
+			} else {
+				g_connected = 0U;
+			}
+			fprintf(stderr, "gnm_mbimd: CONNECT sess=%u act=%u req_ip=%u -> conn=%u iptype=%u ext=0x%04x\n",
+				sess, act, req_ip, g_connected, g_active_ip_type, g_ext_ver);
 		}
 		put32(info + 0, sess);
 		put32(info + 4, g_connected ? 1U : 3U); /* Activated / Deactivated */
 		put32(info + 8, 0);                     /* VoiceCallState: None */
-		put32(info + 12, 1);                    /* IPType: IPv4 */
+		put32(info + 12, g_active_ip_type);     /* Negotiated IPType (IPv4 or IPv4v6) */
 		memcpy(info + 16, UUID_CONTEXT_INTERNET, 16);
 		put32(info + 32, 0);                    /* NwError */
 		if (g_ext_ver >= 0x0300) {
@@ -841,25 +890,41 @@ static void handle_basic_connect(int fd, uint32_t tid, uint32_t cid,
 	case CID_IP_CONFIGURATION: {
 		uint32_t cur = 60;
 		uint32_t dns_cnt = g_dns2 ? 2U : (g_dns1 ? 1U : 0U);
+		uint32_t v6_avail = g_has_ipv6 ? 0x03U : 0x00U; /* IPv6: Addr|GW when dual-stack enabled */
 		put32(info + 0, 0);
-		put32(info + 4, 0x0FU);
-		put32(info + 8, 0x00U);
+		put32(info + 4, 0x0FU);      /* IPv4: Addr|GW|DNS|MTU */
+		put32(info + 8, v6_avail);   /* IPv6: Addr|GW when dual-stack enabled */
 		put32(info + 12, 1);
 		put32(info + 16, cur);
 		put32(info + cur, 24);
 		memcpy(info + cur + 4, &g_client_ip, 4);
 		cur += 8;
-		put32(info + 20, 0); put32(info + 24, 0);
+		if (g_has_ipv6) {
+			put32(info + 20, 1);
+			put32(info + 24, cur);
+			put32(info + cur, 64);
+			memcpy(info + cur + 4, g_client_ip6, 16);
+			cur += 20;
+		} else {
+			put32(info + 20, 0); put32(info + 24, 0);
+		}
 		put32(info + 28, cur);
 		memcpy(info + cur, &g_gw_ip, 4);
 		cur += 4;
-		put32(info + 32, 0);
+		if (g_has_ipv6) {
+			put32(info + 32, cur);
+			memcpy(info + cur, g_gw_ip6, 16);
+			cur += 16;
+		} else {
+			put32(info + 32, 0);
+		}
 		put32(info + 36, dns_cnt);
 		put32(info + 40, dns_cnt ? cur : 0);
 		if (g_dns1) { memcpy(info + cur, &g_dns1, 4); cur += 4; }
 		if (g_dns2) { memcpy(info + cur, &g_dns2, 4); cur += 4; }
 		put32(info + 44, 0); put32(info + 48, 0);
-		put32(info + 52, 1500); put32(info + 56, 0);
+		put32(info + 52, g_mtu);
+		put32(info + 56, g_has_ipv6 ? g_mtu : 0);
 		send_cmd_done(fd, tid, UUID_BASIC_CONNECT, cid, MBIM_STATUS_SUCCESS, info, cur);
 		break;
 	}

@@ -123,7 +123,7 @@ ensure_eth0_name() {
 }
 
 get_upstream_iface() {
-    for d in $(ls /sys/class/net 2>/dev/null | grep -E '^(rmnet|ccmni)[0-9]+$' | sort); do
+    for d in $(ls /sys/class/net 2>/dev/null | grep -E '^(v4-)?(rmnet|ccmni)[0-9]+$' | sort); do
         if "$IP_BIN" -4 addr show dev "$d" 2>/dev/null | grep -q 'inet '; then
             if "$IP_BIN" route show table "$d" 2>/dev/null | grep -q '^default '; then
                 echo "$d"
@@ -131,8 +131,14 @@ get_upstream_iface() {
             fi
         fi
     done
-    for d in $(ls /sys/class/net 2>/dev/null | grep -E '^(rmnet|ccmni)[0-9]+$' | sort); do
+    for d in $(ls /sys/class/net 2>/dev/null | grep -E '^(v4-)?(rmnet|ccmni)[0-9]+$' | sort); do
         if "$IP_BIN" -4 addr show dev "$d" 2>/dev/null | grep -q 'inet '; then
+            echo "$d"
+            return 0
+        fi
+    done
+    for d in $(ls /sys/class/net 2>/dev/null | grep -E '^(rmnet|ccmni)[0-9]+$' | sort); do
+        if "$IP_BIN" -6 addr show dev "$d" scope global 2>/dev/null | grep -q 'inet6 '; then
             echo "$d"
             return 0
         fi
@@ -264,6 +270,18 @@ ensure_native_tether() {
     return 0
 }
 
+cmd_cleanup() {
+    cleanup_legacy_ncm_net
+    for iface in eth0 usb0; do
+        if [ -d "/sys/class/net/$iface" ]; then
+            is_android_tethered "$iface" && tether_ctl untether "$iface" >/dev/null 2>&1 || true
+            "$IP_BIN" addr flush dev "$iface" 2>/dev/null || true
+            "$IP_BIN" link set dev "$iface" down 2>/dev/null || true
+        fi
+    done
+    rm -f "$FLAG_FILE" "$IFACE_FILE" "$UP_FILE" "$DNS_FILE"
+}
+
 restore_rndis_gadget() {
     keep_flag="${1:-0}"
     log_ncm "Restoring stock RNDIS+ADB gadget (keep_flag=$keep_flag)"
@@ -275,6 +293,10 @@ restore_rndis_gadget() {
     cur_if=$(get_ncm_iface || true)
     if [ -n "$cur_if" ] && is_android_tethered "$cur_if"; then
         tether_ctl untether "$cur_if" >/dev/null 2>&1 || true
+    fi
+    if [ -n "$cur_if" ] && [ -d "/sys/class/net/$cur_if" ]; then
+        "$IP_BIN" addr flush dev "$cur_if" 2>/dev/null || true
+        "$IP_BIN" link set dev "$cur_if" down 2>/dev/null || true
     fi
 
     echo "none" > "$GADGET/UDC" 2>/dev/null || echo "" > "$GADGET/UDC" 2>/dev/null || true
@@ -344,16 +366,19 @@ cmd_enable() {
 
     if [ -d /sys/class/net/rndis0 ]; then
         tether_ctl untether rndis0 >/dev/null 2>&1 || true
+        "$IP_BIN" addr flush dev rndis0 2>/dev/null || true
+        "$IP_BIN" link set dev rndis0 down 2>/dev/null || true
     fi
 
     # Keep wireless ADB backup reachable during USB re-enumeration
     [ -z "$(getprop service.adb.tcp.port 2>/dev/null)" ] && setprop service.adb.tcp.port 5555 2>/dev/null || true
 
-    # Cleanly stop MBIM if switching away from it
-    if [ -x /data/adb/modules/galaxy_suite_companion/system/bin/gnm_usb_mbim_ctl.sh ] && [ "$(cat "$STATE_DIR/usb_mbim_mode" 2>/dev/null)" = "1" ]; then
-        pkill -x gnm_mbimd 2>/dev/null || true
-        rm -f "$STATE_DIR/usb_mbim_mode" "$STATE_DIR/gnm_mbimd.pid"
+    # Fully clean up MBIM (daemon + mbim0 IP + ip rules + GNM_MBIM iptables) before claiming NCM
+    if [ -x /data/adb/modules/galaxy_suite_companion/system/bin/gnm_usb_mbim_ctl.sh ]; then
+        sh /data/adb/modules/galaxy_suite_companion/system/bin/gnm_usb_mbim_ctl.sh cleanup >/dev/null 2>&1 || true
     fi
+    pkill -x gnm_mbimd 2>/dev/null || true
+    rm -f "$STATE_DIR/usb_mbim_mode" "$STATE_DIR/gnm_mbimd.pid" "$STATE_DIR/mbim_upstream" "$STATE_DIR/mbim_net_sig"
     # Set NCM flag BEFORE binding UDC so service.sh never races with us
     printf '1\n' > "$FLAG_FILE"
 
@@ -397,6 +422,8 @@ cmd_enable() {
         rm "$f" 2>/dev/null || log_ncm "WARN: rm $f failed"
     done
 
+    # Switch sys.usb.config off rndis,adb so init.mt6853.usb.rc never rewrites PID=0x6864 / rndis_adb
+    setprop sys.usb.config gnm_ncm 2>/dev/null || true
     [ -w "$GADGET/os_desc/use" ] && echo 0 > "$GADGET/os_desc/use" 2>/dev/null || true
     echo "$NCM_VID" > "$GADGET/idVendor" 2>/dev/null || true
     echo "$NCM_PID" > "$GADGET/idProduct" 2>/dev/null || true
@@ -423,12 +450,25 @@ cmd_enable() {
         fi
     fi
 
-    udc_err=$(echo "$UDC_NAME" > "$GADGET/UDC" 2>&1) || {
-        log_ncm "ERROR: UDC bind failed for $UDC_NAME: $udc_err"
+    # Retry UDC bind to avoid transient musb-hdrc teardown races
+    bind_ok=0
+    udc_err=""
+    bw=0
+    while [ "$bw" -lt 3 ]; do
+        udc_err=$(echo "$UDC_NAME" > "$GADGET/UDC" 2>&1) && { bind_ok=1; break; }
+        sleep 0.35
+        bw=$((bw + 1))
+    done
+    if [ "$bind_ok" -eq 0 ]; then
+        log_ncm "ERROR: UDC bind failed for $UDC_NAME after 3 tries: $udc_err"
         restore_rndis_gadget "$keep_on_fail"
         echo "ERROR|UDC bind failed ($udc_err) — rolled back to RNDIS+ADB."
         exit 6
-    }
+    fi
+    # Re-assert NCM VID/PID/config_str after UDC bind
+    echo "$NCM_VID" > "$GADGET/idVendor" 2>/dev/null || true
+    echo "$NCM_PID" > "$GADGET/idProduct" 2>/dev/null || true
+    echo "ncm_adb" > "$CFG/strings/0x409/configuration" 2>/dev/null || true
 
     i=0
     ncm_if=""
@@ -590,20 +630,21 @@ cmd_status() {
     emit mbim_persist "$mbim_persist"
     emit qmult "$live_qmult"
     emit vid_pid "$(cat "$GADGET/idVendor" 2>/dev/null):$(cat "$GADGET/idProduct" 2>/dev/null)"
+    emit config_str "$(cat "$CFG/strings/0x409/configuration" 2>/dev/null)"
 }
 
 case "${1:-status}" in
     enable) cmd_enable ;;
     disable)
-        if [ -f "$STATE_DIR/usb_mbim_mode" ]; then
-            pkill -x gnm_mbimd 2>/dev/null || true
-            rm -f "$STATE_DIR/usb_mbim_mode" "$STATE_DIR/gnm_mbimd.pid"
+        if [ -x /data/adb/modules/galaxy_suite_companion/system/bin/gnm_usb_mbim_ctl.sh ]; then
+            sh /data/adb/modules/galaxy_suite_companion/system/bin/gnm_usb_mbim_ctl.sh cleanup >/dev/null 2>&1 || true
         fi
         restore_rndis_gadget 0
         echo "OK|Restored stock RNDIS+ADB mode."
         ;;
+    cleanup) cmd_cleanup ;;
     reconcile) cmd_reconcile ;;
     set-qmult) shift; cmd_set_qmult "$@" ;;
     status) cmd_status ;;
-    *) echo "Usage: $0 {status|enable|disable|reconcile|set-qmult <1|2|4|8|16|32> [0|1]}"; exit 1 ;;
+    *) echo "Usage: $0 {status|enable|disable|cleanup|reconcile|set-qmult <1|2|4|8|16|32> [0|1]}"; exit 1 ;;
 esac

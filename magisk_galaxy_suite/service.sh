@@ -263,8 +263,11 @@ apply_rndis_tuning() {
     [ -w /sys/module/usb_f_rndis/parameters/rndis_ul_max_pkt_per_xfer ] && [ "$(cat /sys/module/usb_f_rndis/parameters/rndis_ul_max_pkt_per_xfer 2>/dev/null)" != "$UL_PKT" ] && echo "$UL_PKT" > /sys/module/usb_f_rndis/parameters/rndis_ul_max_pkt_per_xfer 2>/dev/null || true
     [ -w /sys/module/u_ether/parameters/rndis_gso ] && [ "$(cat /sys/module/u_ether/parameters/rndis_gso 2>/dev/null)" != "$RNDIS_GSO" ] && echo "$RNDIS_GSO" > /sys/module/u_ether/parameters/rndis_gso 2>/dev/null || true
     [ -w /sys/module/u_ether/parameters/tx_wakeup_threshold ] && [ "$(cat /sys/module/u_ether/parameters/tx_wakeup_threshold 2>/dev/null)" != "$TX_WAKE" ] && echo "$TX_WAKE" > /sys/module/u_ether/parameters/tx_wakeup_threshold 2>/dev/null || true
-    if [ -n "$RNDIS_QMULT" ] && [ -w /sys/module/u_ether/parameters/qmult ]; then
-        [ "$(cat /sys/module/u_ether/parameters/qmult 2>/dev/null)" != "$RNDIS_QMULT" ] && echo "$RNDIS_QMULT" > /sys/module/u_ether/parameters/qmult 2>/dev/null || true
+    if [ -n "$RNDIS_QMULT" ]; then
+        # Configfs qmult controls u_ether ring size (DEFAULT_QLEN=64 -> clamp 1..16 = 64..1024 reqs)
+        SAFE_QMULT=$RNDIS_QMULT
+        [ "$SAFE_QMULT" -gt 16 ] && SAFE_QMULT=16
+        [ -w /config/usb_gadget/g1/functions/rndis.gs4/qmult ] && [ "$(cat /config/usb_gadget/g1/functions/rndis.gs4/qmult 2>/dev/null)" != "$SAFE_QMULT" ] && echo "$SAFE_QMULT" > /config/usb_gadget/g1/functions/rndis.gs4/qmult 2>/dev/null || true
     fi
 }
 apply_rndis_tuning
@@ -276,17 +279,22 @@ if [ -d /sys/class/net/rndis0 ]; then
     fi
 fi
 
-# Steer network packet processing to CPUs 2-7 (mask fc) unless overridden or ultra_stable_profile active
+# Steer network packet processing to CPUs 2-7 (mask fc) unless overridden, ultra_stable_profile active,
+# or single-queue USB gadget (mbim0 / NCM eth0) which performs best with RPS=0
 if [ ! -f "$ETH_STATE/watchdog_skip_rps" ] && [ ! -f "$ETH_STATE/ultra_stable_profile" ]; then
     for q in /sys/class/net/*/queues/rx-*/rps_cpus; do
         [ -f "$q" ] || continue
         dev=$(echo "$q" | awk -F/ '{print $5}')
+        [ "$dev" = "mbim0" ] && continue
+        [ "$dev" = "eth0" ] && [ "$(cat "$ETH_STATE/usb_ncm_mode" 2>/dev/null)" = "1" ] && continue
         [ -f "$ETH_STATE/interface_overrides/$dev/rps_cpus" ] && continue
         echo "fc" > "$q" 2>/dev/null
     done
     for q in /sys/class/net/*/queues/rx-*/rps_flow_cnt; do
         [ -f "$q" ] || continue
         dev=$(echo "$q" | awk -F/ '{print $5}')
+        [ "$dev" = "mbim0" ] && continue
+        [ "$dev" = "eth0" ] && [ "$(cat "$ETH_STATE/usb_ncm_mode" 2>/dev/null)" = "1" ] && continue
         [ -f "$ETH_STATE/interface_overrides/$dev/rps_cpus" ] && continue
         echo 4096 > "$q" 2>/dev/null
     done
@@ -590,7 +598,7 @@ sysctl -w net.ipv6.conf.all.hop_limit=64 2>/dev/null
 sysctl -w net.ipv6.conf.default.hop_limit=64 2>/dev/null
 for hl_file in /proc/sys/net/ipv6/conf/*/hop_limit; do
     case "$hl_file" in
-        */rmnet*/hop_limit|*/v4-rmnet*/hop_limit|*/swlan*/hop_limit|*/rndis*/hop_limit|*/ccmni*/hop_limit)
+        */rmnet*/hop_limit|*/v4-rmnet*/hop_limit|*/swlan*/hop_limit|*/rndis*/hop_limit|*/mbim*/hop_limit|*/eth0/hop_limit|*/ccmni*/hop_limit)
             echo 64 > "$hl_file" 2>/dev/null || true
             ;;
     esac
@@ -829,7 +837,7 @@ reconcile_multi_device_aqm() {
     # Keep hop_limit=64 on any newly created cellular/tether interface and re-verify GNM_HL + tc egress TTL/HL clamp
     for hl_file in /proc/sys/net/ipv6/conf/*/hop_limit; do
         case "$hl_file" in
-            */rmnet*/hop_limit|*/v4-rmnet*/hop_limit|*/swlan*/hop_limit|*/rndis*/hop_limit|*/ccmni*/hop_limit)
+            */rmnet*/hop_limit|*/v4-rmnet*/hop_limit|*/swlan*/hop_limit|*/rndis*/hop_limit|*/mbim*/hop_limit|*/eth0/hop_limit|*/ccmni*/hop_limit)
                 [ "$(cat "$hl_file" 2>/dev/null)" = "64" ] || echo 64 > "$hl_file" 2>/dev/null || true
                 ;;
         esac
@@ -1666,6 +1674,16 @@ auto_usb_tether_boot() {
        [ -d /sys/class/net/eth0 ] && [ "$(cat /sys/class/net/eth0/carrier 2>/dev/null)" = "1" ]; then
         echo "Auto-USB-tether skipped: active USB-Ethernet link detected" >> "$LOG"
         return 0
+    fi
+
+    if [ "$(cat "$ETH_STATE/usb_mbim_mode" 2>/dev/null)" = "1" ]; then
+        MBIM_CTL="$MODDIR/system/bin/gnm_usb_mbim_ctl.sh"
+        if [ -x "$MBIM_CTL" ]; then
+            sleep 5
+            echo "Auto-USB-tether: starting USB CDC-MBIM+ADB mode" >> "$LOG"
+            sh "$MBIM_CTL" enable >> "$LOG" 2>&1 || true
+            return 0
+        fi
     fi
 
     if [ "$(cat "$ETH_STATE/usb_ncm_mode" 2>/dev/null)" = "1" ]; then
