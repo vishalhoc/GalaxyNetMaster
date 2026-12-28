@@ -6,6 +6,7 @@
 
 STATE_DIR="/data/adb/galaxy_suite_companion"
 MBIM_FLAG="$STATE_DIR/usb_mbim_mode"
+MBIM_EXT_VER_FILE="$STATE_DIR/mbim_ext_version"
 MBIM_PID="$STATE_DIR/gnm_mbimd.pid"
 MBIM_UP_FILE="$STATE_DIR/mbim_upstream"
 NCM_FLAG="$STATE_DIR/usb_ncm_mode"
@@ -86,6 +87,14 @@ get_isp_dns() {
     [ -n "$up" ] && raw=$(dumpsys connectivity 2>/dev/null | grep -A 4 "$up" | grep -oE 'DnsAddresses: \[[^]]*\]' | head -n 1)
     [ -z "$raw" ] && raw=$(dumpsys connectivity 2>/dev/null | grep -oE 'DnsAddresses: \[[^]]*\]' | head -n 1)
     printf '%s' "$raw" | grep -oE '[0-9]{1,3}(\.[0-9]{1,3}){3}' | awk '!seen[$0]++' | head -n 2
+}
+
+get_mbim_ext_ver() {
+    v=$(cat "$MBIM_EXT_VER_FILE" 2>/dev/null | tr -d ' \r\n')
+    case "$v" in
+        0x0100|0x0200|0x0300|0x0400) echo "$v" ;;
+        *) echo "0x0200" ;;
+    esac
 }
 
 stop_mbimd() {
@@ -189,7 +198,8 @@ setup_mbim_net() {
     # Already applied fq_codel while mbim0 was DOWN above; do not call tc replace live!
 
     stop_mbimd
-    "$MBIMD_BIN" "$MBIM_CLIENT" "$MBIM_GW" "$dns1" "$dns2" "$op" "$plmn" "$apn" "$bb" >> "$LOG_FILE" 2>&1 </dev/null &
+    ext_ver=$(get_mbim_ext_ver)
+    "$MBIMD_BIN" "$MBIM_CLIENT" "$MBIM_GW" "$dns1" "$dns2" "$op" "$plmn" "$apn" "$bb" "$ext_ver" >> "$LOG_FILE" 2>&1 </dev/null &
     echo "$!" > "$MBIM_PID"
     printf '%s\n' "$up_if" > "$MBIM_UP_FILE"
     sleep 0.4
@@ -246,11 +256,24 @@ cmd_enable() {
     echo 0x01 > "$GADGET/bDeviceProtocol" 2>/dev/null || true
     echo "mbim_adb" > "$CFG/strings/0x409/configuration" 2>/dev/null || true
 
-    ln -s "$MBIM_FUNC" "$CFG/f1" 2>/dev/null || {
+    ext_ver=$(get_mbim_ext_ver)
+    [ -w "$MBIM_FUNC/ext_version" ] && echo "$ext_ver" > "$MBIM_FUNC/ext_version" 2>/dev/null || true
+    ln_ok=0
+    lw=0
+    while [ "$lw" -lt 8 ]; do
+        if ln -s "$MBIM_FUNC" "$CFG/f1" 2>/dev/null; then
+            ln_ok=1
+            break
+        fi
+        rm -f "$CFG/f1" 2>/dev/null || true
+        sleep 0.25
+        lw=$((lw + 1))
+    done
+    if [ "$ln_ok" -eq 0 ]; then
         log_mbim "ERROR: failed linking mbim.gs0"
         [ "$keep_on_fail" = "1" ] || rm -f "$MBIM_FLAG"
         exit 6
-    }
+    fi
     if [ -d "$ADB_FUNC" ] && ! has_adb_link; then
         rm -f "$CFG/f2" 2>/dev/null || true
         if ! ln -s "$ADB_FUNC" "$CFG/f2" 2>/dev/null; then
