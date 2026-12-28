@@ -263,10 +263,16 @@ apply_rndis_tuning() {
     fi
 }
 apply_rndis_tuning
-[ -d /sys/class/net/rndis0 ] && ip link set dev rndis0 txqueuelen 1000 2>/dev/null || true
+if [ -d /sys/class/net/rndis0 ]; then
+    if [ -f "$ETH_STATE/ultra_stable_profile" ]; then
+        ip link set dev rndis0 txqueuelen 2000 2>/dev/null || true
+    else
+        ip link set dev rndis0 txqueuelen 1000 2>/dev/null || true
+    fi
+fi
 
-# Steer network packet processing to CPUs 2-7 (mask fc) unless overridden per interface
-if [ ! -f "$ETH_STATE/watchdog_skip_rps" ]; then
+# Steer network packet processing to CPUs 2-7 (mask fc) unless overridden or ultra_stable_profile active
+if [ ! -f "$ETH_STATE/watchdog_skip_rps" ] && [ ! -f "$ETH_STATE/ultra_stable_profile" ]; then
     for q in /sys/class/net/*/queues/rx-*/rps_cpus; do
         [ -f "$q" ] || continue
         dev=$(echo "$q" | awk -F/ '{print $5}')
@@ -400,7 +406,7 @@ if should_apply_profile_group conntrack_buffers; then
         [ "$cur_hs" -lt 65536 ] && echo 65536 > /sys/module/nf_conntrack/parameters/hashsize 2>/dev/null
     fi
 fi
-if should_apply_profile_group tcp_network; then
+if should_apply_profile_group tcp_network && [ ! -f "$ETH_STATE/ultra_stable_profile" ]; then
     sysctl -w net.ipv4.tcp_window_scaling=1 2>/dev/null
     sysctl -w net.ipv4.tcp_fastopen=3 2>/dev/null
     sysctl -w net.ipv4.tcp_slow_start_after_idle=0 2>/dev/null
@@ -409,9 +415,11 @@ if should_apply_profile_group tcp_network; then
     sysctl -w net.ipv4.tcp_notsent_lowat=131072 2>/dev/null
     sysctl -w net.ipv4.tcp_limit_output_bytes=262144 2>/dev/null
 fi
-sysctl -w net.core.netdev_max_backlog=8192 2>/dev/null
-sysctl -w net.core.default_qdisc=fq_codel 2>/dev/null
-sysctl -w net.ipv4.tcp_congestion_control=bbr 2>/dev/null
+if [ ! -f "$ETH_STATE/ultra_stable_profile" ]; then
+    sysctl -w net.core.netdev_max_backlog=8192 2>/dev/null
+    sysctl -w net.core.default_qdisc=fq_codel 2>/dev/null
+    sysctl -w net.ipv4.tcp_congestion_control=bbr 2>/dev/null
+fi
 sysctl -w net.ipv4.tcp_low_latency=1 2>/dev/null
 sysctl -w net.ipv4.tcp_autocorking=0 2>/dev/null
 # Suppress noisy debug-level kernel printk (e.g. u_ether eth_start_xmit burst callbacks)
@@ -422,13 +430,28 @@ if [ ! -f "$ETH_STATE/keep_cpu_min_lock" ] && [ -w /proc/ppm/policy/userlimit_mi
     echo "1 -1" > /proc/ppm/policy/userlimit_min_cpu_freq 2>/dev/null || true
 fi
 
-# Schedutil latency hint on Big Cores
+# Schedutil latency hint (500us when ultra_stable_profile active to avoid 0us thrash)
+SCHED_UP=0
+[ -f "$ETH_STATE/ultra_stable_profile" ] && SCHED_UP=500
 for d in /sys/devices/system/cpu/cpu*/cpufreq/schedutil; do
-    [ -d "$d" ] && echo 0 > "$d/up_rate_limit_us" 2>/dev/null
+    [ -d "$d" ] && echo "$SCHED_UP" > "$d/up_rate_limit_us" 2>/dev/null
 done
 
-# IRQ Affinity to Cortex-A76 Big Cores (0xc0) — includes DPMAIF_AP modem DMA engine
+# IRQ Affinity: when ultra_stable_profile is active, split modem/USB/Wi-Fi across distinct cores
+# (DPMAIF_AP->CPU7/0x80, musb-hdrc->CPU6/0x40, wlan0->CPU5/0x20) to eliminate cross-IRQ contention.
 pin_net_irqs_big() {
+    if [ -f "$ETH_STATE/ultra_stable_profile" ]; then
+        for irq in $(awk -F: '/DPMAIF_AP/ {print $1}' /proc/interrupts 2>/dev/null | tr -d ' '); do
+            [ -w "/proc/irq/$irq/smp_affinity" ] && [ "$(cat /proc/irq/$irq/smp_affinity 2>/dev/null)" != "80" ] && echo "80" > "/proc/irq/$irq/smp_affinity" 2>/dev/null || true
+        done
+        for irq in $(awk -F: '/musb-hdrc/ {print $1}' /proc/interrupts 2>/dev/null | tr -d ' '); do
+            [ -w "/proc/irq/$irq/smp_affinity" ] && [ "$(cat /proc/irq/$irq/smp_affinity 2>/dev/null)" != "40" ] && echo "40" > "/proc/irq/$irq/smp_affinity" 2>/dev/null || true
+        done
+        for irq in $(awk -F: '/wlan0/ {print $1}' /proc/interrupts 2>/dev/null | tr -d ' '); do
+            [ -w "/proc/irq/$irq/smp_affinity" ] && [ "$(cat /proc/irq/$irq/smp_affinity 2>/dev/null)" != "20" ] && echo "20" > "/proc/irq/$irq/smp_affinity" 2>/dev/null || true
+        done
+        return 0
+    fi
     for irq in $(awk -F: '/DPMAIF|wlan|wifi|musb|ccci|rmnet|conn|MD_|mtk_cmdq/ {print $1}' /proc/interrupts 2>/dev/null | tr -d ' '); do
         if [ -w "/proc/irq/$irq/smp_affinity" ]; then
             cur_aff=$(cat "/proc/irq/$irq/smp_affinity_list" 2>/dev/null)
@@ -702,10 +725,18 @@ apply_multi_device_aqm() {
         [ -d "$rdev_path" ] || continue
         rdev=${rdev_path##*/}
         ip addr show dev "$rdev" 2>/dev/null | grep -q 'inet' || continue
-        ip link set dev "$rdev" txqueuelen 1000 2>/dev/null || true
-        for q in "$rdev_path"/queues/rx-*; do [ -w "$q/rps_cpus" ] && echo fc > "$q/rps_cpus" 2>/dev/null || true; done
-        has_qdisc_override "$rdev" && continue
-        apply_rmnet_default_aqm "$rdev"
+        if [ -f "$ETH_STATE/ultra_stable_profile" ]; then
+            ip link set dev "$rdev" txqueuelen 2000 2>/dev/null || true
+            for q in "$rdev_path"/queues/rx-*; do [ -w "$q/rps_cpus" ] && echo 0 > "$q/rps_cpus" 2>/dev/null || true; done
+            has_qdisc_override "$rdev" && continue
+            "$TC_BIN" qdisc replace dev "$rdev" parent 1:1 fq_codel limit 1024 target 2ms interval 25ms ecn 2>/dev/null || apply_rmnet_default_aqm "$rdev"
+            "$TC_BIN" qdisc replace dev "$rdev" parent 1:2 fq_codel limit 1024 target 2ms interval 25ms ecn 2>/dev/null || true
+        else
+            ip link set dev "$rdev" txqueuelen 1000 2>/dev/null || true
+            for q in "$rdev_path"/queues/rx-*; do [ -w "$q/rps_cpus" ] && echo fc > "$q/rps_cpus" 2>/dev/null || true; done
+            has_qdisc_override "$rdev" && continue
+            apply_rmnet_default_aqm "$rdev"
+        fi
     done
     for v4_path in /sys/class/net/v4-rmnet[0-9]*; do
         [ -d "$v4_path" ] || continue
@@ -716,8 +747,14 @@ apply_multi_device_aqm() {
         "$TC_BIN" qdisc replace dev "$v4dev" root fq_codel limit 1024 flows 1024 target 3ms interval 40ms quantum 1372 noecn 2>/dev/null || true
     done
     if [ -d /sys/class/net/rndis0 ]; then
-        ip link set dev rndis0 txqueuelen 1000 2>/dev/null || true
-        has_qdisc_override rndis0 || "$TC_BIN" qdisc replace dev rndis0 root fq_codel limit 1024 flows 1024 target 3ms interval 40ms quantum 1514 noecn 2>/dev/null || true
+        if [ -f "$ETH_STATE/ultra_stable_profile" ]; then
+            ip link set dev rndis0 txqueuelen 2000 2>/dev/null || true
+            for q in /sys/class/net/rndis0/queues/rx-*; do [ -w "$q/rps_cpus" ] && echo 0 > "$q/rps_cpus" 2>/dev/null || true; done
+            has_qdisc_override rndis0 || "$TC_BIN" qdisc replace dev rndis0 root fq_codel limit 1024 target 3ms interval 30ms quantum 1514 ecn 2>/dev/null || true
+        else
+            ip link set dev rndis0 txqueuelen 1000 2>/dev/null || true
+            has_qdisc_override rndis0 || "$TC_BIN" qdisc replace dev rndis0 root fq_codel limit 1024 flows 1024 target 3ms interval 40ms quantum 1514 noecn 2>/dev/null || true
+        fi
         apply_rndis_tuning
     fi
     if [ -d /sys/class/net/swlan0 ]; then
@@ -751,14 +788,27 @@ reconcile_multi_device_aqm() {
         rdev=${rdev_path##*/}
         ip addr show dev "$rdev" 2>/dev/null | grep -q 'inet' || continue
         has_qdisc_override "$rdev" && continue
-        if ! "$TC_BIN" qdisc show dev "$rdev" 2>/dev/null | grep -q 'fq_codel .*limit 1024p'; then
+        if [ -f "$ETH_STATE/ultra_stable_profile" ]; then
+            [ "$(cat "/sys/class/net/$rdev/tx_queue_len" 2>/dev/null)" = "2000" ] || ip link set dev "$rdev" txqueuelen 2000 2>/dev/null || true
+            for q in "$rdev_path"/queues/rx-*; do [ -w "$q/rps_cpus" ] && [ "$(cat "$q/rps_cpus" 2>/dev/null)" != "00" ] && echo 0 > "$q/rps_cpus" 2>/dev/null || true; done
+            if ! "$TC_BIN" qdisc show dev "$rdev" 2>/dev/null | grep -q 'target 2ms interval 25ms'; then
+                "$TC_BIN" qdisc replace dev "$rdev" parent 1:1 fq_codel limit 1024 target 2ms interval 25ms ecn 2>/dev/null || true
+                "$TC_BIN" qdisc replace dev "$rdev" parent 1:2 fq_codel limit 1024 target 2ms interval 25ms ecn 2>/dev/null || true
+            fi
+        elif ! "$TC_BIN" qdisc show dev "$rdev" 2>/dev/null | grep -q 'fq_codel .*limit 1024p'; then
             ip link set dev "$rdev" txqueuelen 1000 2>/dev/null || true
             for q in "$rdev_path"/queues/rx-*; do [ -w "$q/rps_cpus" ] && echo fc > "$q/rps_cpus" 2>/dev/null || true; done
             apply_rmnet_default_aqm "$rdev"
         fi
     done
     if [ -d /sys/class/net/rndis0 ]; then
-        if ! has_qdisc_override rndis0 && ! "$TC_BIN" qdisc show dev rndis0 2>/dev/null | grep -q 'fq_codel .*limit 1024p'; then
+        if [ -f "$ETH_STATE/ultra_stable_profile" ]; then
+            [ "$(cat /sys/class/net/rndis0/tx_queue_len 2>/dev/null)" = "2000" ] || ip link set dev rndis0 txqueuelen 2000 2>/dev/null || true
+            for q in /sys/class/net/rndis0/queues/rx-*; do [ -w "$q/rps_cpus" ] && [ "$(cat "$q/rps_cpus" 2>/dev/null)" != "00" ] && echo 0 > "$q/rps_cpus" 2>/dev/null || true; done
+            if ! has_qdisc_override rndis0 && ! "$TC_BIN" qdisc show dev rndis0 2>/dev/null | grep -q 'target 3ms interval 30ms'; then
+                "$TC_BIN" qdisc replace dev rndis0 root fq_codel limit 1024 target 3ms interval 30ms quantum 1514 ecn 2>/dev/null || true
+            fi
+        elif ! has_qdisc_override rndis0 && ! "$TC_BIN" qdisc show dev rndis0 2>/dev/null | grep -q 'fq_codel .*limit 1024p'; then
             ip link set dev rndis0 txqueuelen 1000 2>/dev/null || true
             "$TC_BIN" qdisc replace dev rndis0 root fq_codel limit 1024 flows 1024 target 3ms interval 40ms quantum 1514 noecn 2>/dev/null || true
         fi
@@ -792,15 +842,26 @@ reconcile_multi_device_aqm() {
     fi
     if [ -r "$ETH_STATE/packet_optimizer/transport.override" ]; then
         apply_transport_override
+    elif [ -f "$ETH_STATE/ultra_stable_profile" ]; then
+        [ "$(sysctl -n net.core.rmem_max 2>/dev/null)" = "16777216" ] || sysctl -w net.core.rmem_max=16777216 net.core.wmem_max=16777216 net.core.rmem_default=262144 net.core.wmem_default=262144 >/dev/null 2>&1 || true
+        [ "$(sysctl -n net.core.netdev_budget_usecs 2>/dev/null)" = "4000" ] || sysctl -w net.core.netdev_budget_usecs=4000 >/dev/null 2>&1 || true
+        [ "$(sysctl -n net.core.netdev_budget 2>/dev/null)" = "600" ] || sysctl -w net.core.netdev_budget=600 >/dev/null 2>&1 || true
+        [ "$(sysctl -n net.core.netdev_max_backlog 2>/dev/null)" = "4096" ] || sysctl -w net.core.netdev_max_backlog=4096 >/dev/null 2>&1 || true
+        [ "$(sysctl -n net.core.busy_poll 2>/dev/null)" = "0" ] || sysctl -w net.core.busy_poll=0 net.core.busy_read=0 >/dev/null 2>&1 || true
+        [ "$(sysctl -n net.ipv4.tcp_notsent_lowat 2>/dev/null)" = "65536" ] || sysctl -w net.ipv4.tcp_notsent_lowat=65536 >/dev/null 2>&1 || true
+        [ "$(sysctl -n net.ipv4.tcp_limit_output_bytes 2>/dev/null)" = "131072" ] || sysctl -w net.ipv4.tcp_limit_output_bytes=131072 >/dev/null 2>&1 || true
+        [ "$(sysctl -n net.netfilter.nf_conntrack_max 2>/dev/null)" = "262144" ] || sysctl -w net.netfilter.nf_conntrack_max=262144 >/dev/null 2>&1 || true
+        pin_net_irqs_big
     elif should_apply_profile_group tcp_network; then
         [ "$(sysctl -n net.core.netdev_budget_usecs 2>/dev/null)" = "8000" ] || sysctl -w net.core.netdev_budget_usecs=8000 >/dev/null 2>&1 || true
         [ "$(sysctl -n net.core.netdev_budget 2>/dev/null)" = "1200" ] || sysctl -w net.core.netdev_budget=1200 >/dev/null 2>&1 || true
         [ -f "$ETH_STATE/packet_optimizer/socket_custom" ] || [ "$(sysctl -n net.core.netdev_max_backlog 2>/dev/null)" = "8192" ] || sysctl -w net.core.netdev_max_backlog=8192 >/dev/null 2>&1 || true
         [ "$(sysctl -n net.ipv4.tcp_notsent_lowat 2>/dev/null)" = "131072" ] || sysctl -w net.ipv4.tcp_notsent_lowat=131072 >/dev/null 2>&1 || true
     fi
-    if should_apply_profile_group irq_affinity; then
+    if [ ! -f "$ETH_STATE/ultra_stable_profile" ] && should_apply_profile_group irq_affinity; then
         pin_net_irqs_big
     fi
+    reconcile_cdrx_keepawake
     # Only run full stealth.conf rebuild if file changed or an enabled DNS redirect rule is missing (prevents 30s iptables churn!)
     SC_FILE="$ETH_STATE/stealth.conf"
     SC_SIG=$(cksum "$SC_FILE" 2>/dev/null | awk '{print $1":"$2}')
@@ -1430,6 +1491,53 @@ apply_saved_network_overrides() {
             ;;
         esac
     fi
+
+    tcp_cc_file=/data/adb/galaxy_suite_companion/tcp_cc_override
+    if [ -r "$tcp_cc_file" ]; then
+        desired_cc=$(cat "$tcp_cc_file" 2>/dev/null)
+        if [ -n "$desired_cc" ] && grep -qw "$desired_cc" /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null; then
+            cur_cc=$(cat /proc/sys/net/ipv4/tcp_congestion_control 2>/dev/null)
+            [ "$cur_cc" = "$desired_cc" ] || sysctl -w "net.ipv4.tcp_congestion_control=$desired_cc" >/dev/null 2>&1
+        fi
+    fi
+}
+
+# 5G/LTE CDRX Anti-Sleep UL-Only Keep-Awake (zero external traffic, ~5-9 kbps to carrier GW)
+reconcile_cdrx_keepawake() {
+    ms_file="$ETH_STATE/cdrx_keepawake_ms"
+    pid_file="$ETH_STATE/cdrx_keepawake.pid"
+    gw_file="$ETH_STATE/cdrx_keepawake.gw"
+    ms=0
+    [ -r "$ms_file" ] && ms=$(cat "$ms_file" 2>/dev/null | tr -dc '0-9')
+    [ -z "$ms" ] && ms=0
+    if [ "$ms" -lt 20 ] || [ "$ms" -gt 100 ]; then
+        if [ -f "$pid_file" ]; then
+            old_pid=$(cat "$pid_file" 2>/dev/null)
+            [ -n "$old_pid" ] && kill "$old_pid" 2>/dev/null || true
+            rm -f "$pid_file"
+        fi
+        if [ -f "$gw_file" ]; then
+            old_gw=$(cat "$gw_file" 2>/dev/null)
+            [ -n "$old_gw" ] && iptables -w 2 -t mangle -D OUTPUT -d "$old_gw" -p icmp -j ACCEPT 2>/dev/null || true
+            rm -f "$gw_file"
+        fi
+        return 0
+    fi
+    gw=$(ip route show dev rmnet0 2>/dev/null | awk '/proto kernel.*src/{print $1}' | head -n 1 | sed 's|\.[0-9]*/.*|.1|')
+    [ -n "$gw" ] || return 0
+    old_pid=$(cat "$pid_file" 2>/dev/null || echo "")
+    old_gw=$(cat "$gw_file" 2>/dev/null || echo "")
+    if [ -n "$old_pid" ] && [ "$old_gw" = "$gw" ] && kill -0 "$old_pid" 2>/dev/null; then
+        return 0
+    fi
+    [ -n "$old_pid" ] && kill "$old_pid" 2>/dev/null || true
+    [ -n "$old_gw" ] && [ "$old_gw" != "$gw" ] && iptables -w 2 -t mangle -D OUTPUT -d "$old_gw" -p icmp -j ACCEPT 2>/dev/null || true
+    iptables -w 2 -t mangle -C OUTPUT -d "$gw" -p icmp -j ACCEPT 2>/dev/null || iptables -w 2 -t mangle -I OUTPUT 1 -d "$gw" -p icmp -j ACCEPT 2>/dev/null || true
+    printf '%s\n' "$gw" > "$gw_file"
+    iv="0.0${ms}"
+    [ "$ms" -eq 100 ] && iv="0.10"
+    nohup ping -i "$iv" -s 0 -t 1 -q "$gw" >/dev/null 2>&1 </dev/null &
+    echo $! > "$pid_file"
 }
 
 setup_eth0_tether
@@ -1438,6 +1546,7 @@ if [ -x "$MODDIR/startup_scripts.sh" ]; then
     sh "$MODDIR/startup_scripts.sh" apply >> "$LOG" 2>&1
 fi
 apply_saved_network_overrides
+reconcile_cdrx_keepawake
 
 enforce_acc_limits() {
     ACC_CONF=/data/adb/galaxy_acc.conf
@@ -1514,6 +1623,7 @@ fi
         fix_usbeth
         setup_eth0_tether
         apply_saved_network_overrides
+reconcile_cdrx_keepawake
         setup_adb_network
         acc_ticks=$((acc_ticks + 1))
         if [ "$acc_ticks" -ge 10 ]; then

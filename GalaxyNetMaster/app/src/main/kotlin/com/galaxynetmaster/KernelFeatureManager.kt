@@ -153,7 +153,9 @@ data class KernelFeatureSnapshot(
     // Ultra-Stable Multi-Client Gaming Profile
     val ultraStableProfileEnabled: Boolean = false,
     val rndisGso: Int? = null,
-    val rndisTxDrops: Long? = null
+    val rndisTxDrops: Long? = null,
+    val cdrxKeepAwakeMs: Int = 0,
+    val cdrxGateway: String = ""
 )
 
 object KernelFeatureManager {
@@ -370,6 +372,8 @@ object KernelFeatureManager {
             emit ultra_profile "${'$'}([ -f $PERSIST_DIR/ultra_stable_profile ] && [ \"${'$'}(cat $PERSIST_DIR/ultra_stable_profile 2>/dev/null)\" = '1' ] && echo 1 || echo 0)"
             emit rndis_gso "${'$'}(cat /sys/module/u_ether/parameters/rndis_gso 2>/dev/null)"
             emit rndis_tx_drop "${'$'}(cat /sys/class/net/rndis0/statistics/tx_dropped 2>/dev/null)"
+            emit cdrx_ms "${'$'}(cat $PERSIST_DIR/cdrx_keepawake_ms 2>/dev/null || echo 0)"
+            emit cdrx_gw "${'$'}(ip route show dev rmnet0 2>/dev/null | awk '/proto kernel.*src/{print ${'$'}1}' | head -n 1 | sed 's|\.[0-9]*/.*|.1|')"
         """.trimIndent()
 
         val result = RootShell.run(script, timeoutSecs = 25)
@@ -549,7 +553,9 @@ object KernelFeatureManager {
             bbr2MinRttWinSec = values["bbr2_min_rtt"]?.toIntOrNull(),
             ultraStableProfileEnabled = flag("ultra_profile"),
             rndisGso = values["rndis_gso"]?.toIntOrNull(),
-            rndisTxDrops = values["rndis_tx_drop"]?.toLongOrNull()
+            rndisTxDrops = values["rndis_tx_drop"]?.toLongOrNull(),
+            cdrxKeepAwakeMs = values["cdrx_ms"]?.toIntOrNull() ?: 0,
+            cdrxGateway = values["cdrx_gw"].orEmpty()
         )
     }
 
@@ -769,6 +775,10 @@ object KernelFeatureManager {
             tc_bin=$(command -v tc 2>/dev/null || echo /system/bin/tc)
             sysctl -w \
               net.ipv4.tcp_congestion_control=bbr2 \
+              net.core.rmem_default=262144 \
+              net.core.wmem_default=262144 \
+              net.core.rmem_max=16777216 \
+              net.core.wmem_max=16777216 \
               net.ipv4.tcp_rmem="4096 131072 16777216" \
               net.ipv4.tcp_wmem="4096 65536 8388608" \
               net.ipv4.tcp_limit_output_bytes=131072 \
@@ -782,12 +792,20 @@ object KernelFeatureManager {
               net.core.netdev_max_backlog=4096 \
               net.core.netdev_budget=600 \
               net.core.netdev_budget_usecs=4000 \
-              net.core.busy_poll=50 \
-              net.core.busy_read=50 \
+              net.core.busy_poll=0 \
+              net.core.busy_read=0 \
+              net.netfilter.nf_conntrack_max=262144 \
               net.core.default_qdisc=fq_codel \
               vm.swappiness=10 \
               vm.page-cluster=0 \
               vm.vfs_cache_pressure=20 >/dev/null
+            # Split IRQs to eliminate cross-IRQ contention (DPMAIF_AP->CPU7, musb-hdrc->CPU6, wlan0->CPU5)
+            for irq in ${'$'}(awk -F: '/DPMAIF_AP/ {print ${'$'}1}' /proc/interrupts 2>/dev/null | tr -d ' '); do [ -w "/proc/irq/${'$'}irq/smp_affinity" ] && echo 80 > "/proc/irq/${'$'}irq/smp_affinity" 2>/dev/null || true; done
+            for irq in ${'$'}(awk -F: '/musb-hdrc/ {print ${'$'}1}' /proc/interrupts 2>/dev/null | tr -d ' '); do [ -w "/proc/irq/${'$'}irq/smp_affinity" ] && echo 40 > "/proc/irq/${'$'}irq/smp_affinity" 2>/dev/null || true; done
+            for irq in ${'$'}(awk -F: '/wlan0/ {print ${'$'}1}' /proc/interrupts 2>/dev/null | tr -d ' '); do [ -w "/proc/irq/${'$'}irq/smp_affinity" ] && echo 20 > "/proc/irq/${'$'}irq/smp_affinity" 2>/dev/null || true; done
+            # Disable RPS cross-CPU spraying on single-queue rndis0 & rmnet0 (prevents TCP OFO reordering)
+            for dev in rndis0 rmnet0; do for q in /sys/class/net/${'$'}dev/queues/rx-*/rps_cpus; do [ -w "${'$'}q" ] && echo 0 > "${'$'}q" 2>/dev/null || true; done; done
+            for d in /sys/devices/system/cpu/cpufreq/schedutil /sys/devices/system/cpu/cpu*/cpufreq/schedutil; do [ -d "${'$'}d" ] && echo 500 > "${'$'}d/up_rate_limit_us" 2>/dev/null || true; done
             echo 10 > /sys/module/tcp_bbr2/parameters/min_rtt_win_sec 2>/dev/null || true
             echo 100 > /sys/module/tcp_bbr2/parameters/probe_rtt_mode_ms 2>/dev/null || true
             echo 10 > /sys/module/tcp_bbr2/parameters/loss_thresh 2>/dev/null || true
@@ -797,20 +815,26 @@ object KernelFeatureManager {
             echo 8 > /sys/module/usb_f_rndis/parameters/rndis_dl_max_pkt_per_xfer 2>/dev/null || true
             echo 4 > /sys/module/usb_f_rndis/parameters/rndis_ul_max_pkt_per_xfer 2>/dev/null || true
             ip link set dev rndis0 txqueuelen 2000 2>/dev/null || true
+            ip link set dev rmnet0 txqueuelen 2000 2>/dev/null || true
+            ip link set dev swlan0 txqueuelen 2000 2>/dev/null || true
             iptables -t mangle -D POSTROUTING -m connbytes --connbytes 2097152 --connbytes-dir both --connbytes-mode bytes -j DSCP --set-dscp-class CS1 -m comment --comment GNM_ULTRA_CS1 2>/dev/null || true
             iptables -t mangle -A POSTROUTING -m connbytes --connbytes 2097152 --connbytes-dir both --connbytes-mode bytes -j DSCP --set-dscp-class CS1 -m comment --comment GNM_ULTRA_CS1
+            if ip link show rmnet0 2>/dev/null | grep -q 'state UP'; then
+              "${'$'}tc_bin" qdisc replace dev rmnet0 parent 1:1 fq_codel limit 1024 target 2ms interval 25ms ecn 2>/dev/null || true
+              "${'$'}tc_bin" qdisc replace dev rmnet0 parent 1:2 fq_codel limit 1024 target 2ms interval 25ms ecn 2>/dev/null || true
+            fi
             if ip link show rndis0 2>/dev/null | grep -q 'state UP'; then
               "${'$'}tc_bin" qdisc replace dev rndis0 clsact 2>/dev/null || true
               "${'$'}tc_bin" filter del dev rndis0 ingress prio 10 2>/dev/null || true
               "${'$'}tc_bin" filter add dev rndis0 ingress prio 10 protocol ip matchall action ctinfo dscp 0xfc000000 0x02000000 2>/dev/null || true
-              "${'$'}tc_bin" qdisc replace dev rndis0 root fq_codel target 3ms interval 30ms quantum 1514 ecn 2>/dev/null || true
+              "${'$'}tc_bin" qdisc replace dev rndis0 root fq_codel limit 1024 target 3ms interval 30ms quantum 1514 ecn 2>/dev/null || true
             fi
             printf '1\n' > $PERSIST_DIR/ultra_stable_profile
             printf 'bbr2\n' > $PERSIST_DIR/tcp_cc_override
             printf 'fq_codel\n' > $PERSIST_DIR/default_qdisc_override
             printf '65536\n' > $PERSIST_DIR/tcp_notsent_lowat_override
             printf 'dl_max_pkt=8\nul_max_pkt=4\nrndis_gso=0\ntx_wakeup_threshold=4\nqmult=64\n' > $PERSIST_DIR/rndis_tuning
-            echo "Ultra-Stable Multi-Client Profile ENABLED (bbr2, rndis_gso=0, zero-drop USB, connbytes+ctinfo, fq_codel 3ms/30ms)."
+            echo "Ultra-Stable Multi-Client Profile ENABLED (bbr2, 16M/8M, bp=0, split IRQ 80/40/20, rps=0, rmnet0 2ms/25ms ECN, rndis_gso=0)."
             """.trimIndent()
         } else {
             """
@@ -843,6 +867,48 @@ object KernelFeatureManager {
         }
         val res = RootShell.run(cmd, timeoutSecs = 20)
         res.output.ifBlank { if (res.success) "Profile updated." else "Profile update failed (exit ${res.exitCode})." }
+    }
+
+    suspend fun setCdrxKeepAwake(intervalMs: Int): String = withContext(Dispatchers.IO) {
+        val ms = when (intervalMs) {
+            in 20..100 -> intervalMs
+            else -> 0
+        }
+        val script = """
+            mkdir -p $PERSIST_DIR
+            pid_file=$PERSIST_DIR/cdrx_keepawake.pid
+            gw_file=$PERSIST_DIR/cdrx_keepawake.gw
+            if [ -f "${'$'}pid_file" ]; then
+                old_pid=${'$'}(cat "${'$'}pid_file" 2>/dev/null)
+                [ -n "${'$'}old_pid" ] && kill "${'$'}old_pid" 2>/dev/null || true
+                rm -f "${'$'}pid_file"
+            fi
+            if [ -f "${'$'}gw_file" ]; then
+                old_gw=${'$'}(cat "${'$'}gw_file" 2>/dev/null)
+                [ -n "${'$'}old_gw" ] && iptables -w 2 -t mangle -D OUTPUT -d "${'$'}old_gw" -p icmp -j ACCEPT 2>/dev/null || true
+                rm -f "${'$'}gw_file"
+            fi
+            pkill -f 'ping -i 0\..* -s 0 -t 1 -q ' 2>/dev/null || true
+            printf '%s\n' '$ms' > $PERSIST_DIR/cdrx_keepawake_ms
+            if [ '$ms' -eq 0 ]; then
+                echo "5G/LTE CDRX Anti-Sleep Pulse DISABLED."
+            else
+                gw=${'$'}(ip route show dev rmnet0 2>/dev/null | awk '/proto kernel.*src/{print ${'$'}1}' | head -n 1 | sed 's|\.[0-9]*/.*|.1|')
+                if [ -z "${'$'}gw" ]; then
+                    echo "Saved ${ms}ms CDRX pulse (waiting for rmnet0 carrier gateway)."
+                else
+                    iptables -w 2 -t mangle -C OUTPUT -d "${'$'}gw" -p icmp -j ACCEPT 2>/dev/null || iptables -w 2 -t mangle -I OUTPUT 1 -d "${'$'}gw" -p icmp -j ACCEPT 2>/dev/null || true
+                    printf '%s\n' "${'$'}gw" > "${'$'}gw_file"
+                    iv="0.0${ms}"
+                    [ '$ms' -eq 100 ] && iv="0.10"
+                    nohup ping -i "${'$'}iv" -s 0 -t 1 -q "${'$'}gw" >/dev/null 2>&1 </dev/null &
+                    echo ${'$'}! > "${'$'}pid_file"
+                    echo "✓ 5G/LTE CDRX Anti-Sleep Pulse ACTIVE (${ms}ms UL-only → ${'$'}gw, ~0 replies, zero external load)."
+                fi
+            fi
+        """.trimIndent()
+        val res = RootShell.run(script, timeoutSecs = 10)
+        res.output.ifBlank { if (res.success) "CDRX pulse set to ${ms}ms." else "Failed (exit ${res.exitCode})." }
     }
 
     suspend fun setConntrackTimestamp(enabled: Boolean): String = withContext(Dispatchers.IO) {

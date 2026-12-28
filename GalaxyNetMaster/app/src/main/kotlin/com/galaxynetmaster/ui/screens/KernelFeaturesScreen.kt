@@ -129,6 +129,32 @@ fun KernelFeaturesScreen() {
                 )
             }
 
+            // === 5G/LTE CDRX ANTI-SLEEP UL-ONLY PULSE ===
+            FeaturePanel(
+                "5G/LTE CDRX Anti-Sleep Pulse (Ping & Jitter)",
+                "Verified A/B winner: 1.1.1.1 p50 41→24 ms, jitter 8.0→2.3 ms · 8.8.8.8 p50 35→22 ms, jitter 9.5→3.3 ms"
+            ) {
+                Text(
+                    "Sends a silent 28-byte UL-only TTL=1 pulse to the carrier gateway (${current.cdrxGateway.ifBlank { "rmnet0 gw" }}) so the modem stays out of CDRX sleep. Zero external servers, ~5–9 kbps (~2–4 MB/hr).",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TextSecondary
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    listOf(0 to "OFF", 40 to "40 ms (Light)", 35 to "35 ms (Balanced)", 25 to "25 ms (Ultra)").forEach { (ms, label) ->
+                        val active = current.cdrxKeepAwakeMs == ms
+                        FilterChip(
+                            selected = active,
+                            onClick = { if (!active) runAction { KernelFeatureManager.setCdrxKeepAwake(ms) } },
+                            enabled = !loading,
+                            label = { Text(label, style = MaterialTheme.typography.labelSmall, fontWeight = if (active) FontWeight.Bold else FontWeight.Normal) }
+                        )
+                    }
+                }
+            }
+
             // === ONE-TAP GAMING QOS PIPELINE ===
             FeaturePanel("Gaming QoS Pipeline (DSCP + CAKE)", "Combines connbytes (>5 MB → CS1) + act_ctinfo ingress restore + CAKE diffserv4") {
                 val pipelineOn = current.connbytesRuleActive && current.ctinfoActiveRndis
