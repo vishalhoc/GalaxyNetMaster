@@ -650,6 +650,8 @@ cmd_status() {
     emit config_str "$(cat "$CFG/strings/0x409/configuration" 2>/dev/null)"
     emit ext_version "$(cat "$MBIM_FUNC/ext_version" 2>/dev/null)"
     emit agg_us "$(cat "$MBIM_FUNC/agg_us" 2>/dev/null)"
+    emit max_ntb_size "$(cat "$MBIM_FUNC/max_ntb_size" 2>/dev/null)"
+    [ -r "$MBIM_FUNC/stats" ] && sed 's/^/mbim_/' "$MBIM_FUNC/stats" 2>/dev/null || true
     emit dev_ctrl "$( [ -c /dev/mbim_ctrl ] && echo 1 || echo 0 )"
     emit mbim0 "$( [ -d /sys/class/net/mbim0 ] && echo 1 || echo 0 )"
     emit mbim0_ip "$("$IP_BIN" -4 addr show dev mbim0 2>/dev/null | awk '/inet /{print $2}' | head -n 1)"
