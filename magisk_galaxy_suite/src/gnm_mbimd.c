@@ -144,8 +144,8 @@ static uint32_t g_connected = 0;
 static uint32_t g_reg_mode = 1;
 
 /* MBIMEx version negotiation state */
-static uint16_t g_max_ext_ver = 0x0200; /* Default MBIMEx 2.0 (100% Connected + 5G NSA) */
-static uint16_t g_ext_ver = 0x0200;     /* Active negotiated version */
+static uint16_t g_max_ext_ver = 0x0300; /* Default MBIMEx 3.0 (100% Connected + LTE, 5G(NSA)) */
+static uint16_t g_ext_ver = 0x0300;     /* Active negotiated version */
 
 /* Live radio metrics */
 static uint32_t g_rssi = 20;
@@ -441,16 +441,28 @@ static void handle_basic_connect(int fd, uint32_t tid, uint32_t cid,
 	}
 	case CID_SUBSCRIBER_READY: {
 		uint32_t slot = (in_len >= 4) ? get32(in) : 0;
+		fprintf(stderr, "gnm_mbimd: READY in_len=%u slot=0x%08x ext=0x%04x\n", in_len, slot, g_ext_ver);
 		if (g_ext_ver >= 0x0400) {
-			/* MBIM_SUBSCRIBER_READY_INFO_EX4: ReadyState(0) Flags(4) Imsi(8,12) Iccid(16,20) ReadyInfo(24) EC(28) SlotId(32) */
-			uint32_t cur = 36;
-			put32(info + 0, 1);    /* Initialized */
-			put32(info + 4, 0x06); /* SIMRemovabilityKnown | SIMRemovable */
+			/* MBIM_SUBSCRIBER_READY_INFO_EX4 (Table 4.18.3-3):
+			 *   0..3   ReadyState   (1 = Initialized)
+			 *   4..7   Flags        (0x06 = SIMRemovabilityKnown | SIMRemovable)
+			 *   8..15  SubscriberId (Offset, Size)
+			 *  16..23  SimIccId     (Offset, Size)
+			 *  24..27  ReadyInfo    (0 = None)
+			 *  28..31  ElementCount (0)
+			 *  32..35  SlotId       (0)
+			 *  36..39  SlotState    (5 = MBIM_MS_UICCSLOT_STATE Active)
+			 */
+			uint32_t out_slot = (slot == 0xFFFFFFFFU) ? 0U : slot;
+			uint32_t cur = 40;
+			put32(info + 0, 1);
+			put32(info + 4, 0x06);
 			write_pair(info, 8, &cur, "404960000000001");
 			write_pair(info, 16, &cur, "89919600000000000001");
-			put32(info + 24, 0);   /* ReadyInfo: None */
-			put32(info + 28, 0);   /* TelephoneNumber ElementCount = 0 */
-			put32(info + 32, (slot == 0xFFFFFFFFU) ? 0U : slot); /* SlotId */
+			put32(info + 24, 0);
+			put32(info + 28, 0);
+			put32(info + 32, out_slot);
+			put32(info + 36, 5U); /* StateActive */
 			send_cmd_done(fd, tid, UUID_BASIC_CONNECT, cid, MBIM_STATUS_SUCCESS, info, cur);
 		} else if (g_ext_ver >= 0x0300) {
 			/* MBIM_SUBSCRIBER_READY_INFO_EX3: ReadyState(0) Flags(4) Imsi(8,12) Iccid(16,20) ReadyInfo(24) EC(28) */
@@ -603,23 +615,34 @@ static void handle_basic_connect(int fd, uint32_t tid, uint32_t cid,
 		memcpy(info + 16, UUID_CONTEXT_INTERNET, 16);
 		put32(info + 32, 0);                    /* NwError */
 		if (g_ext_ver >= 0x0300) {
-			/* MBIMEx 3.0/4.0: experimental EX3/EX4 CONNECT_INFO_EX3 with TLV(10) WCHAR_STR.
-			 * Note: on Windows 11 Build 26300 (cxwmbclass.sys 10.0.26100.9818), returning
-			 * CONTEXT_NOT_ACTIVATED (16) unblocks ReadyInfo EX4 / PacketService V3;
-			 * keep 0x0200 as default until EX3/EX4 CONNECT_INFO query format is finalized. */
-			if (!g_connected && cmd_type == 0) {
-				send_cmd_done(fd, tid, UUID_BASIC_CONNECT, cid, 16U, NULL, 0);
-				break;
-			}
+			/* MBIM_CONNECT_INFO_EX3 / EX4 (Table 4.9):
+			 *   0..3   SessionId (UINT32)
+			 *   4..7   ActivationState (UINT32)
+			 *   8..11  VoiceCallState (UINT32)
+			 *   12..15 ContextSessionType / IpType (UINT32)
+			 *   16..31 ContextPurposeType (UUID)
+			 *   32..35 NwError (UINT32)
+			 *   36..39 AccessMedia (MBIM_MS_ACCESS_MEDIA_TYPE: 0=None, 1=3GPP)
+			 *   40..   AccessString (MBIM_TLV_IE, Type=10 MBIM_TLV_TYPE_WCHAR_STR)
+			 *   next   SNSSAI (MBIM_TLV_IE, Type=2 MBIM_TLV_TYPE_SINGLE_NSSAI, DataLength=0 if pre-5G SA)
+			 */
 			const char *apn = g_connected ? g_apn : "";
 			uint32_t raw_len = put_utf16(info + 48, apn);
 			uint32_t pad_len = (4U - (raw_len & 3U)) & 3U;
+			uint32_t off = 48 + raw_len + pad_len;
 			put32(info + 36, g_connected ? 1U : 0U);
-			put16(info + 40, 10); /* MBIM_TLV_TYPE_WCHAR_STR */
+			/* Named TLV 1: AccessString (MBIM_TLV_TYPE_WCHAR_STR = 10) */
+			put16(info + 40, 10);
 			info[42] = 0;
 			info[43] = (uint8_t)pad_len;
 			put32(info + 44, raw_len);
-			send_cmd_done(fd, tid, UUID_BASIC_CONNECT, cid, MBIM_STATUS_SUCCESS, info, 48 + raw_len + pad_len);
+			/* Named TLV 2: SNSSAI (MBIM_TLV_TYPE_SINGLE_NSSAI = 2, DataLength = 0) */
+			put16(info + off + 0, 2);
+			info[off + 2] = 0;
+			info[off + 3] = 0;
+			put32(info + off + 4, 0);
+			off += 8;
+			send_cmd_done(fd, tid, UUID_BASIC_CONNECT, cid, MBIM_STATUS_SUCCESS, info, off);
 		} else {
 			send_cmd_done(fd, tid, UUID_BASIC_CONNECT, cid, MBIM_STATUS_SUCCESS, info, 36);
 		}

@@ -93,7 +93,7 @@ get_mbim_ext_ver() {
     v=$(cat "$MBIM_EXT_VER_FILE" 2>/dev/null | tr -d ' \r\n')
     case "$v" in
         0x0100|0x0200|0x0300|0x0400) echo "$v" ;;
-        *) echo "0x0200" ;;
+        *) echo "0x0300" ;;
     esac
 }
 
