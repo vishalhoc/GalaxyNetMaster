@@ -365,6 +365,8 @@ static void refresh_live_state(void) {
 		}
 	}
 
+	if (g_has_nr && g_ext_ver >= 0x0200)
+		g_active_dc = DC_LTE | DC_5G_NSA;
 	if (g_has_nr) {
 		if (g_dl_bps < 480000000ULL) g_dl_bps = 480000000ULL;
 		if (g_ul_bps < 480000000ULL) g_ul_bps = 480000000ULL;
@@ -1300,33 +1302,39 @@ static void refresh_sms_inbox(void) {
 	refresh_sms_inbox_ex(0);
 }
 
-static uint32_t encode_sms_deliver_pdu(const struct gnm_sms_entry *e, uint8_t *pdu, uint32_t max_len);
+static int g_tz_inited = 0;
+static long g_tz_offset_sec = 0;
+static int g_tz_qh = 0;
+
+static void refresh_tz_offset(void) {
+	if (g_tz_inited) return;
+	g_tz_inited = 1;
+	char tzbuf[32];
+	read_cmd_line("date +%z 2>/dev/null", tzbuf, sizeof(tzbuf));
+	/* Expect format like +0530 or -0400 */
+	if (strlen(tzbuf) >= 5 && (tzbuf[0] == '+' || tzbuf[0] == '-')) {
+		int sign = (tzbuf[0] == '-') ? -1 : 1;
+		int hh = (tzbuf[1] - '0') * 10 + (tzbuf[2] - '0');
+		int mm = (tzbuf[3] - '0') * 10 + (tzbuf[4] - '0');
+		if (hh >= 0 && hh <= 14 && mm >= 0 && mm < 60) {
+			g_tz_offset_sec = (long)sign * (hh * 3600L + mm * 60L);
+			g_tz_qh = sign * (hh * 4 + mm / 15);
+		}
+	}
+	fprintf(stderr, "gnm_mbimd: TZ offset=%ld sec (%+d quarter-hours, raw='%s')\n",
+		g_tz_offset_sec, g_tz_qh, tzbuf);
+}
 
 static void push_sms_deliver_indicate(int fd, const struct gnm_sms_entry *e) {
-	uint8_t pdu[192];
-	uint32_t pdu_len = encode_sms_deliver_pdu(e, pdu, sizeof(pdu));
-	if (pdu_len == 0) return;
-
-	/* 1) Notify SMS_STORE_STATUS (NewMessage + MessageIndex) */
+	/* Send ONLY MBIM_CID_SMS_STORE_STATUS (NewMessage + MessageIndex).
+	 * Windows WwanSvc/SmsRouter immediately queries CID_SMS_READ(flag=1, idx=e->id)
+	 * once per message — avoiding duplicate deliveries and bogus Class-0 events! */
 	uint8_t st[8];
 	put32(st + 0, 0x02U); /* MBIM_SMS_FLAG_NEW_MESSAGE */
 	put32(st + 4, e->id);
 	send_indicate(fd, UUID_SMS, CID_SMS_STORE_STATUS, st, 8);
-
-	/* 2) Push unsolicited MBIM_CID_SMS_READ with the newly arrived SMS-DELIVER PDU */
-	uint8_t rd[256];
-	memset(rd, 0, sizeof(rd));
-	put32(rd + 0, 0);              /* Format = PDU */
-	put32(rd + 4, 1);              /* ElementCount = 1 */
-	put32(rd + 8, 16);             /* PduRef[0].Offset */
-	put32(rd + 12, 16 + pdu_len);  /* PduRef[0].Size */
-	put32(rd + 16, e->id);         /* MessageIndex */
-	put32(rd + 20, 0);             /* MessageStatus = New */
-	put32(rd + 24, 16);            /* PduDataOffset */
-	put32(rd + 28, pdu_len);       /* PduDataLength */
-	memcpy(rd + 32, pdu, pdu_len);
-	send_indicate(fd, UUID_SMS, CID_SMS_READ, rd, align4(32 + pdu_len));
-	fprintf(stderr, "gnm_mbimd: SMS PUSH NEW id=%u from=%s pdu_len=%u\n", e->id, e->addr, pdu_len);
+	fprintf(stderr, "gnm_mbimd: SMS NOTIFY NEW id=%u from=%s date_ms=%llu\n",
+		e->id, e->addr, (unsigned long long)e->date_ms);
 }
 
 static void poll_and_push_new_sms(int fd) {
@@ -1351,10 +1359,13 @@ static void poll_and_push_new_sms(int fd) {
 
 	/* g_sms[] is sorted DESC (newest first); push new messages oldest-first */
 	uint32_t max_pushed = g_last_notified_sms_id;
+	int pushed = 0;
 	for (int i = (int)g_sms_count - 1; i >= 0; i--) {
 		if (g_sms[i].id > g_last_notified_sms_id) {
+			if (pushed > 0) usleep(150000);
 			push_sms_deliver_indicate(fd, &g_sms[i]);
 			if (g_sms[i].id > max_pushed) max_pushed = g_sms[i].id;
+			pushed++;
 		}
 	}
 	if (max_pushed > g_last_notified_sms_id) {
@@ -1429,7 +1440,8 @@ static uint32_t encode_sms_deliver_pdu(const struct gnm_sms_entry *e, uint8_t *p
 	pdu[pos++] = 0x00; /* TP-PID */
 	pdu[pos++] = 0x08; /* TP-DCS = UCS-2 (supports ASCII, OTPs, Hindi, symbols) */
 
-	time_t ts = (time_t)(e->date_ms / 1000ULL);
+	refresh_tz_offset();
+	time_t ts = (time_t)(e->date_ms / 1000ULL) + (time_t)g_tz_offset_sec;
 	struct tm tmv;
 	gmtime_r(&ts, &tmv);
 	pdu[pos++] = bcd_swap(tmv.tm_year % 100);
@@ -1438,7 +1450,10 @@ static uint32_t encode_sms_deliver_pdu(const struct gnm_sms_entry *e, uint8_t *p
 	pdu[pos++] = bcd_swap(tmv.tm_hour);
 	pdu[pos++] = bcd_swap(tmv.tm_min);
 	pdu[pos++] = bcd_swap(tmv.tm_sec);
-	pdu[pos++] = 0x00; /* TZ = UTC */
+	/* 3GPP TS 23.040 §9.2.3.11: quarter-hours from GMT, bit 3 (0x08) = sign */
+	uint8_t tz_byte = bcd_swap((int)(g_tz_qh < 0 ? -g_tz_qh : g_tz_qh));
+	if (g_tz_qh < 0) tz_byte |= 0x08U;
+	pdu[pos++] = tz_byte;
 
 	uint32_t udl_max = (max_len - pos - 1);
 	if (udl_max > 134) udl_max = 134; /* single SMS-DELIVER limit */
@@ -1652,14 +1667,12 @@ static void send_sms_status_indications(int fd) {
 	write_pair(info, 16, &cur, get_effective_smsc());
 	send_indicate(fd, UUID_SMS, CID_SMS_CONFIGURATION, info, cur);
 
-	/* Unsolicited SMS_STORE_STATUS (clears "Message store full : Unknown" -> No!) */
+	/* Unsolicited SMS_STORE_STATUS (clears "Message store full : Unknown" -> No!
+	 * Use Flag=0 on CONNECT so old already-seen SMS aren't re-notified;
+	 * poll_and_push_new_sms() sends 0x02 for every genuinely new SMS!) */
 	memset(info, 0, sizeof(info));
-	uint32_t has_new = 0, new_id = 0;
-	for (uint32_t i = 0; i < g_sms_count; i++) {
-		if (!g_sms[i].is_read) { has_new = 0x02U; new_id = g_sms[i].id; break; }
-	}
-	put32(info + 0, has_new);
-	put32(info + 4, new_id);
+	put32(info + 0, 0x00U);
+	put32(info + 4, 0U);
 	send_indicate(fd, UUID_SMS, CID_SMS_STORE_STATUS, info, 8);
 }
 
@@ -1873,6 +1886,7 @@ int main(int argc, char **argv) {
 	fprintf(stderr, "gnm_mbimd: listening on %s (op=%s plmn=%s apn=%s bb=%s max_ext=0x%04x)\n",
 		MBIM_DEV, g_operator, g_plmn, g_apn, g_baseband, g_max_ext_ver);
 	load_last_sms_id();
+	refresh_tz_offset();
 
 	uint8_t buf[MBIM_MAX_MSG];
 	char us[40];
