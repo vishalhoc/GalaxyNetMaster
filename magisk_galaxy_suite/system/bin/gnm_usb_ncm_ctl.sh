@@ -282,10 +282,35 @@ is_raw_mode() {
     [ "$(cat "$RAW_MODE_FILE" 2>/dev/null | tr -d ' \r\n')" = "1" ] && echo "1" || echo "0"
 }
 
+find_ethtool() {
+    for cand in /debug_ramdisk/ethtool /data/adb/ethtool /data/adb/modules/galaxy_suite_companion/system/bin/ethtool /system/bin/ethtool; do
+        [ -x "$cand" ] && { echo "$cand"; return 0; }
+    done
+    command -v ethtool 2>/dev/null
+}
+
+# CRITICAL SM-M326B 4.14.186 fix: rmnet0 GRO coalesces 5G NSA packets into 66KB super-packets
+# (> f_ncm max_ntb_size 61440B), collapsing Android BPF-offloaded NCM from ~200+ Mbps to ~8-10 Mbps!
+# Disabling GRO on cellular upstreams while NCM is active gives 22x+ speedup (8.9 -> 208+ Mbps, 0 new drops).
+set_upstream_gro() {
+    want="$1" # off | on
+    et=$(find_ethtool || true)
+    [ -n "$et" ] || return 0
+    for d in $(ls /sys/class/net 2>/dev/null | grep -E '^(rmnet|ccmni)[0-9]+$'); do
+        "$IP_BIN" addr show dev "$d" 2>/dev/null | grep -q 'inet' || continue
+        cur=$("$et" -k "$d" 2>/dev/null | awk '/^generic-receive-offload:/ {print $2}')
+        if [ "$cur" != "$want" ] && [ -n "$cur" ]; then
+            "$et" -K "$d" gro "$want" >/dev/null 2>&1 || true
+            log_ncm "Set $d GRO $cur -> $want"
+        fi
+    done
+}
+
 tune_ncm_link() {
     ncm_if="$1"
     [ -d "/sys/class/net/$ncm_if" ] || return 1
     raw_on=$(is_raw_mode)
+    set_upstream_gro off
     # Never flush IP addresses — Android Tethering owns DHCP/IP/NAT/BPF offload!
     "$IP_BIN" link set dev "$ncm_if" txqueuelen 2500 2>/dev/null || true
     for q in /sys/class/net/"$ncm_if"/queues/rx-*/rps_cpus /sys/class/net/"$ncm_if"/queues/tx-*/xps_cpus; do
@@ -385,6 +410,7 @@ ensure_native_tether() {
 
 cmd_cleanup() {
     cleanup_legacy_ncm_net
+    set_upstream_gro on
     for iface in eth0 usb0; do
         if [ -d "/sys/class/net/$iface" ]; then
             is_android_tethered "$iface" && tether_ctl untether "$iface" >/dev/null 2>&1 || true
@@ -399,6 +425,7 @@ restore_rndis_gadget() {
     keep_flag="${1:-0}"
     log_ncm "Restoring stock RNDIS+ADB gadget (keep_flag=$keep_flag)"
     cleanup_legacy_ncm_net
+    set_upstream_gro on
     if [ "$keep_flag" != "1" ]; then
         rm -f "$FLAG_FILE" "$IFACE_FILE" "$UP_FILE" "$DNS_FILE"
     fi
