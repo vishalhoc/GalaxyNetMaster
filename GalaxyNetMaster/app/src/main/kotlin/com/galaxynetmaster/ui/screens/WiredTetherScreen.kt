@@ -274,7 +274,65 @@ fun WiredTetherScreen() {
             }
         }
 
-        // 1b. USB Protocol Switcher: RNDIS ↔ CDC-NCM ↔ CDC-MBIM
+        // 1b. Raw Passthrough Mode: 0 Modification, 0 Blockage, 0 Interference, ISP DNS Only
+        SectionCard(
+            title = "Raw Passthrough (0 Mod · 0 Block · ISP DNS Only)",
+            icon = Icons.Filled.Tune,
+            subtitle = "Pure unmodified ISP data on MBIM & NCM — no TTL/HL/TCPMSS rewrite, no DNS hijack, no drop rules, no AQM shaping, IPv4+IPv6 open",
+            badge = {
+                StatusPill(
+                    label = if (ncmStatus.rawPassthrough) "RAW 100%" else "MODIFIED",
+                    active = ncmStatus.rawPassthrough,
+                    activeColor = Success
+                )
+            }
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        if (ncmStatus.rawPassthrough) "Zero-Modification Raw Mode ON" else "Stealth / Shaping Rules Active",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = if (ncmStatus.rawPassthrough) Success else Warning
+                    )
+                    Text(
+                        "Passes exact live ISP DNS (no 1.1.1.1 DNAT), sets pfifo_fast + agg_us=0, enables IPv6, and clears LAN/ICMP/TTL/HL/TCPMSS rules.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TextSecondary
+                    )
+                }
+                Spacer(Modifier.width(10.dp))
+                Switch(
+                    checked = ncmStatus.rawPassthrough,
+                    enabled = !ncmSwitching,
+                    onCheckedChange = { enable ->
+                        coroutineScope.launch {
+                            ncmSwitching = true
+                            actionMsg = UsbTetherManager.setRawPassthrough(enable)
+                            refresh()
+                            ncmSwitching = false
+                        }
+                    },
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = Color.White,
+                        checkedTrackColor = Success,
+                        uncheckedTrackColor = DarkCardBorder
+                    )
+                )
+            }
+            Spacer(Modifier.height(6.dp))
+            InfoRow("DNS DNAT Hijacks (USB)", if (ncmStatus.dnsDnatRules == 0) "0 (ISP DNS Only)" else "${ncmStatus.dnsDnatRules} active")
+            InfoRow("TTL / HL / TCPMSS Rules", if (ncmStatus.mangleModRules == 0) "0 (Unmodified)" else "${ncmStatus.mangleModRules} active")
+            InfoRow("Block / Drop Rules", if (ncmStatus.blockFilterRules == 0) "0 (No Blockage)" else "${ncmStatus.blockFilterRules} active")
+            InfoRow("IPv6 Passthrough", if (ncmStatus.ipv4OnlyBlock) "BLOCKED (IPV4_ONLY_TETHER=1)" else "OPEN (IPv4 + IPv6)")
+            InfoRow("Queue / Flush", "${if (ncmStatus.mode == "MBIM") ncmStatus.mbimQdisc.ifBlank { "default" } else ncmStatus.ncmQdisc} · agg_us=${if (ncmStatus.mode == "MBIM") ncmStatus.mbimAggUs else ncmStatus.ncmAggUs}")
+        }
+
+        // 1c. USB Protocol Switcher: RNDIS ↔ CDC-NCM ↔ CDC-MBIM
         SectionCard(
             title = "USB Protocol: RNDIS ↔ NCM ↔ MBIM",
             icon = Icons.Filled.SwapHoriz,

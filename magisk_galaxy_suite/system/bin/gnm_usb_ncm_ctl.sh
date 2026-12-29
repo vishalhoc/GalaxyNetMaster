@@ -7,6 +7,7 @@
 
 STATE_DIR="/data/adb/galaxy_suite_companion"
 PREF_PROTO_FILE="$STATE_DIR/usb_preferred_protocol"
+RAW_MODE_FILE="$STATE_DIR/usb_raw_passthrough"
 FLAG_FILE="$STATE_DIR/usb_ncm_mode"
 QMULT_FILE="$STATE_DIR/ncm_qmult"
 NCM_AGG_FILE="$STATE_DIR/ncm_agg_us"
@@ -277,18 +278,31 @@ cleanup_legacy_ncm_net() {
     "$IP_BIN" rule del priority 10991 2>/dev/null || true
 }
 
+is_raw_mode() {
+    [ "$(cat "$RAW_MODE_FILE" 2>/dev/null | tr -d ' \r\n')" = "1" ] && echo "1" || echo "0"
+}
+
 tune_ncm_link() {
     ncm_if="$1"
     [ -d "/sys/class/net/$ncm_if" ] || return 1
+    raw_on=$(is_raw_mode)
     # Never flush IP addresses — Android Tethering owns DHCP/IP/NAT/BPF offload!
     "$IP_BIN" link set dev "$ncm_if" txqueuelen 2500 2>/dev/null || true
-    for q in /sys/class/net/"$ncm_if"/queues/rx-*/rps_cpus; do
+    for q in /sys/class/net/"$ncm_if"/queues/rx-*/rps_cpus /sys/class/net/"$ncm_if"/queues/tx-*/xps_cpus; do
         [ -w "$q" ] && echo 0 > "$q" 2>/dev/null || true
     done
-    [ -w "$NCM_FUNC/agg_us" ] && echo "$(get_ncm_agg_us)" > "$NCM_FUNC/agg_us" 2>/dev/null || true
+    if [ "$raw_on" = "1" ]; then
+        [ -w "$NCM_FUNC/agg_us" ] && echo 0 > "$NCM_FUNC/agg_us" 2>/dev/null || true
+    else
+        [ -w "$NCM_FUNC/agg_us" ] && echo "$(get_ncm_agg_us)" > "$NCM_FUNC/agg_us" 2>/dev/null || true
+    fi
     [ -w "$NCM_FUNC/max_ntb_size" ] && echo "$(get_ncm_max_ntb)" > "$NCM_FUNC/max_ntb_size" 2>/dev/null || true
     if [ -x "$TC_BIN" ]; then
-        want_q=$(get_ncm_qdisc)
+        if [ "$raw_on" = "1" ]; then
+            want_q="pfifo_fast"
+        else
+            want_q=$(get_ncm_qdisc)
+        fi
         cur_q=$("$TC_BIN" qdisc show dev "$ncm_if" 2>/dev/null)
         case "$want_q" in
             fq_pie)
@@ -791,7 +805,27 @@ cmd_status() {
     mbim_apn=$(cat "$STATE_DIR/mbim_net_sig" 2>/dev/null | cut -d'|' -f5)
     mbim_slot=$(cat "$STATE_DIR/mbim_net_sig" 2>/dev/null | cut -d'|' -f4)
     mbim_mtu=$(cat /sys/class/net/mbim0/mtu 2>/dev/null | tr -dc '0-9')
+    raw_mode=$(is_raw_mode)
+    if [ "$raw_mode" = "1" ]; then
+        ncm_agg="0"
+        eff_ncm_qdisc="pfifo_fast"
+    else
+        eff_ncm_qdisc="$(get_ncm_qdisc)"
+    fi
+    dnat_cnt=$("$IPT_BIN" -w 2 -t nat -S PREROUTING 2>/dev/null | grep -cE ' -i (mbim0|eth0|usb0|rndis0) .*--dport 53 .*-j DNAT')
+    ttl_cnt=$("$IPT_BIN" -w 2 -t mangle -S 2>/dev/null | grep -v 'tetherctrl' | grep -vE ' -i (wlan1|ap0|swlan0) ' | grep -cE 'TTL --ttl-set|TCPMSS --clamp-mss-to-pmtu')
+    blk_cnt=$("$IPT_BIN" -w 2 -S 2>/dev/null | grep -cE '^-A (GNM_LAN_LEAK|GNM_ICMP_LEAK|GNM_DOT_BLOCK|GNM_DOH_BLOCK|GNM_QUIC_BLOCK) ')
+    v4only_blk=$(sed -n 's/^IPV4_ONLY_TETHER=//p' "$STATE_DIR/stealth.conf" 2>/dev/null | tail -n 1 | tr -d ' \r\n')
+    [ -z "$v4only_blk" ] && v4only_blk=0
+    mbim_qdisc=""
+    [ -x "$TC_BIN" ] && [ -d /sys/class/net/mbim0 ] && mbim_qdisc=$("$TC_BIN" qdisc show dev mbim0 2>/dev/null | awk '{print $2; exit}')
 
+    emit raw_passthrough "$raw_mode"
+    emit dns_dnat_rules "${dnat_cnt:-0}"
+    emit mangle_mod_rules "${ttl_cnt:-0}"
+    emit block_filter_rules "${blk_cnt:-0}"
+    emit ipv4_only_block "$v4only_blk"
+    emit mbim_qdisc "$mbim_qdisc"
     emit preferred_protocol "$pref_proto"
     emit mode "$mode"
     emit f1 "$f1"
@@ -800,7 +834,7 @@ cmd_status() {
     emit ncm_adv_supported "$ncm_has_adv"
     emit ncm_agg_us "$ncm_agg"
     emit ncm_max_ntb_size "$ncm_max_ntb"
-    emit ncm_qdisc "$(get_ncm_qdisc)"
+    emit ncm_qdisc "$eff_ncm_qdisc"
     emit iface "$iface"
     emit ip_addr "$ip_addr"
     emit oper "$oper"
@@ -848,6 +882,7 @@ case "${1:-status}" in
     set-agg-us) shift; cmd_set_agg_us "$@" ;;
     set-max-ntb) shift; cmd_set_max_ntb "$@" ;;
     set-qdisc) shift; cmd_set_qdisc "$@" ;;
+    set-raw-mode) shift; sh /data/adb/modules/galaxy_suite_companion/system/bin/gnm_usb_mbim_ctl.sh set-raw-mode "$@" ;;
     status) cmd_status ;;
-    *) echo "Usage: $0 {status|enable|disable|stop|cleanup|reconcile|set-qmult|set-agg-us|set-max-ntb|set-qdisc}"; exit 1 ;;
+    *) echo "Usage: $0 {status|enable|disable|stop|cleanup|reconcile|set-qmult|set-agg-us|set-max-ntb|set-qdisc|set-raw-mode}"; exit 1 ;;
 esac

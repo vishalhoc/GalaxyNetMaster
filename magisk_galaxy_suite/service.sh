@@ -593,6 +593,9 @@ elif [ -f "$MODDIR/system/bin/wake_master" ]; then
 fi
 
 # ── 13. Carrier Hotspot & Tethering Anti-Detection & DPI Stealth Engine ───────
+if [ "$(cat "$ETH_STATE/usb_raw_passthrough" 2>/dev/null | tr -d ' \r\n')" = "1" ]; then
+    echo "Raw Passthrough mode enabled: skipping global TTL/HL/TCPMSS & tc egress rewrites" >> "$LOG"
+else
 sysctl -w net.ipv4.ip_default_ttl=64 2>/dev/null
 sysctl -w net.ipv6.conf.all.hop_limit=64 2>/dev/null
 sysctl -w net.ipv6.conf.default.hop_limit=64 2>/dev/null
@@ -689,6 +692,7 @@ apply_egress_ttl_hl_tc() {
     done
 }
 apply_egress_ttl_hl_tc
+fi
 
 # Rate-limit excessive local ICMP echo spam on swlan0 INPUT (e.g. extender probes) without affecting FORWARD gaming traffic
 iptables -w 2 -C INPUT -i swlan0 -p icmp --icmp-type echo-request -m limit --limit 20/sec --limit-burst 40 -j ACCEPT 2>/dev/null || iptables -w 2 -I INPUT 1 -i swlan0 -p icmp --icmp-type echo-request -m limit --limit 20/sec --limit-burst 40 -j ACCEPT 2>/dev/null || true

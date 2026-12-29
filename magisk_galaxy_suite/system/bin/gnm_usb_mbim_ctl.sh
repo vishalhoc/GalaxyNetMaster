@@ -6,6 +6,7 @@
 
 STATE_DIR="/data/adb/galaxy_suite_companion"
 PREF_PROTO_FILE="$STATE_DIR/usb_preferred_protocol"
+RAW_MODE_FILE="$STATE_DIR/usb_raw_passthrough"
 MBIM_FLAG="$STATE_DIR/usb_mbim_mode"
 MBIM_EXT_VER_FILE="$STATE_DIR/mbim_ext_version"
 MBIM_AGG_FILE="$STATE_DIR/mbim_agg_us"
@@ -83,10 +84,144 @@ has_adb_link() {
     return 1
 }
 
+is_raw_mode() {
+    [ "$(cat "$RAW_MODE_FILE" 2>/dev/null | tr -d ' \r\n')" = "1" ] && echo "1" || echo "0"
+}
+
 is_v4_only_stealth() {
+    # Raw passthrough bypasses IPv4-only blocking so ISP IPv6 passes through unmodified
+    [ "$(is_raw_mode)" = "1" ] && { echo "0"; return; }
     [ -r "$STEALTH_CONF" ] || { echo "0"; return; }
     v=$(sed -n 's/^IPV4_ONLY_TETHER=//p' "$STEALTH_CONF" 2>/dev/null | tail -n 1 | tr -d ' \r\n')
     [ "$v" = "1" ] && echo "1" || echo "0"
+}
+
+update_stealth_key() {
+    key="$1"; val="$2"
+    [ -f "$STEALTH_CONF" ] || return 0
+    if grep -q "^${key}=" "$STEALTH_CONF" 2>/dev/null; then
+        sed -i "s/^${key}=.*/${key}=${val}/" "$STEALTH_CONF" 2>/dev/null || true
+    else
+        printf '%s=%s\n' "$key" "$val" >> "$STEALTH_CONF" 2>/dev/null || true
+    fi
+}
+
+clear_usb_interference_rules() {
+    # 1. Remove ALL custom DNS DNAT hijacks (1.1.1.1 / 2606:4700:4700::1111) on USB & tether interfaces
+    for iface in mbim0 eth0 eth1 usb0 rndis0; do
+        "$IPT_BIN" -w 2 -t nat -S PREROUTING 2>/dev/null | grep -E " -i ${iface} .*--dport 53 .*-j DNAT" | while read -r r; do
+            dr=$(printf '%s' "$r" | sed 's/^-A /-D /')
+            eval "$IPT_BIN -w 2 -t nat $dr" 2>/dev/null || true
+        done
+        if [ -x "$IP6T_BIN" ]; then
+            "$IP6T_BIN" -w 2 -t nat -S PREROUTING 2>/dev/null | grep -E " -i ${iface} .*--dport 53 .*-j DNAT" | while read -r r; do
+                dr=$(printf '%s' "$r" | sed 's/^-A /-D /')
+                eval "$IP6T_BIN -w 2 -t nat $dr" 2>/dev/null || true
+            done
+        fi
+    done
+
+    # 2. Remove ALL TTL / HL / TCPMSS mangle packet rewrites on USB interfaces & cellular egress
+    for iface in mbim0 eth0 eth1 usb0 rndis0; do
+        for t in 64 65; do
+            while "$IPT_BIN" -w 2 -t mangle -D PREROUTING -i "$iface" ! -d 224.0.0.0/4 -j TTL --ttl-set "$t" 2>/dev/null; do :; done
+            while "$IPT_BIN" -w 2 -t mangle -D PREROUTING -i "$iface" -j TTL --ttl-set "$t" 2>/dev/null; do :; done
+            while "$IPT_BIN" -w 2 -t mangle -D PREROUTING -i "$iface" ! -d 224.0.0.0/4 -m comment --comment "$TAG" -j TTL --ttl-set "$t" 2>/dev/null; do :; done
+        done
+    done
+    while "$IPT_BIN" -w 2 -t mangle -D POSTROUTING ! -d 224.0.0.0/4 -j TTL --ttl-set 64 2>/dev/null; do :; done
+    while "$IPT_BIN" -w 2 -t mangle -D POSTROUTING -j TTL --ttl-set 64 2>/dev/null; do :; done
+    for ln in $("$IPT_BIN" -w 2 -t mangle -L FORWARD -n --line-numbers 2>/dev/null | awk '/TCPMSS/ && !/tetherctrl/ {print $1}' | sort -rn); do
+        "$IPT_BIN" -w 2 -t mangle -D FORWARD "$ln" 2>/dev/null || true
+    done
+    for wan_pat in 'rmnet+' 'v4-rmnet+' 'ccmni+'; do
+        while "$IPT_BIN" -w 2 -t mangle -D POSTROUTING -o "$wan_pat" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; do :; done
+    done
+    if [ -x "$IP6T_BIN" ]; then
+        while "$IP6T_BIN" -w 2 -t mangle -D POSTROUTING -j GNM_HL 2>/dev/null; do :; done
+        "$IP6T_BIN" -w 2 -t mangle -F GNM_HL 2>/dev/null || true
+        for ln in $("$IP6T_BIN" -w 2 -t mangle -L FORWARD -n --line-numbers 2>/dev/null | awk '/TCPMSS/ && !/tetherctrl/ {print $1}' | sort -rn); do
+            "$IP6T_BIN" -w 2 -t mangle -D FORWARD "$ln" 2>/dev/null || true
+        done
+        for wan_pat in 'rmnet+' 'ccmni+'; do
+            while "$IP6T_BIN" -w 2 -t mangle -D POSTROUTING -o "$wan_pat" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; do :; done
+        done
+    fi
+
+    # 3. Remove tc clsact egress pedit TTL/HL rewrite filters on rmnet* / v4-rmnet* / ccmni*
+    if [ -x "$TC_BIN" ]; then
+        for dev_path in /sys/class/net/rmnet* /sys/class/net/v4-rmnet* /sys/class/net/ccmni*; do
+            [ -d "$dev_path" ] || continue
+            dev=${dev_path##*/}
+            for p in 100 101 102 103 104 105 106 107 108 109; do
+                "$TC_BIN" filter del dev "$dev" egress pref "$p" protocol ipv6 2>/dev/null || true
+            done
+            for p in 110 111 112; do
+                "$TC_BIN" filter del dev "$dev" egress pref "$p" protocol ip 2>/dev/null || true
+            done
+        done
+    fi
+
+    # 4. Remove ALL blockage / drop chains (LAN leak, ICMP traceroute, IPv6-only, RA, DoT, DoH, QUIC, probes)
+    for ch in GNM_LAN_LEAK GNM_ICMP_LEAK GNM_DOT_BLOCK GNM_DOH_BLOCK GNM_QUIC_BLOCK GNM_PROBES; do
+        while "$IPT_BIN" -w 2 -D FORWARD -j "$ch" 2>/dev/null; do :; done
+        "$IPT_BIN" -w 2 -F "$ch" 2>/dev/null || true
+        if [ -x "$IP6T_BIN" ]; then
+            while "$IP6T_BIN" -w 2 -D FORWARD -j "$ch" 2>/dev/null; do :; done
+            "$IP6T_BIN" -w 2 -F "$ch" 2>/dev/null || true
+        fi
+    done
+    if [ -x "$IP6T_BIN" ]; then
+        while "$IP6T_BIN" -w 2 -D FORWARD -j GNM_V4ONLY 2>/dev/null; do :; done
+        "$IP6T_BIN" -w 2 -F GNM_V4ONLY 2>/dev/null || true
+        while "$IP6T_BIN" -w 2 -D OUTPUT -j GNM_RA_BLOCK 2>/dev/null; do :; done
+        "$IP6T_BIN" -w 2 -F GNM_RA_BLOCK 2>/dev/null || true
+    fi
+
+    # 5. Disable conflicting stealth.conf flags so nothing re-applies modification/blockage
+    if [ -f "$STEALTH_CONF" ]; then
+        for kv in "TTL_ENABLED=0" "DNS_REDIRECT=0" "IPV4_ONLY_TETHER=0" "LAN_LEAK_BLOCK=0" "ICMP_TRACEROUTE_BLOCK=0" "BLOCK_HOTSPOT_RA=0" "BLOCK_DOT_853=0" "BLOCK_DOH_443=0" "BLOCK_QUIC_UDP443=0" "OS_PROBE_SHIELD=0" "DSCP_NORMALIZE=0"; do
+            update_stealth_key "${kv%%=*}" "${kv#*=}"
+        done
+    fi
+}
+
+cmd_set_raw_mode() {
+    val=$(printf '%s' "$1" | tr -d ' \r\n')
+    case "$val" in
+        1|on|true)
+            printf '1\n' > "$RAW_MODE_FILE"
+            clear_usb_interference_rules
+            [ -w "$MBIM_FUNC/agg_us" ] && echo 0 > "$MBIM_FUNC/agg_us" 2>/dev/null || true
+            [ -w "$GADGET/functions/ncm.gs0/agg_us" ] && echo 0 > "$GADGET/functions/ncm.gs0/agg_us" 2>/dev/null || true
+            if [ -x "$TC_BIN" ]; then
+                [ -d /sys/class/net/mbim0 ] && "$TC_BIN" qdisc replace dev mbim0 root pfifo_fast 2>/dev/null || true
+                [ -d /sys/class/net/eth0 ] && "$TC_BIN" qdisc replace dev eth0 root pfifo_fast 2>/dev/null || true
+            fi
+            if [ "$(get_active_f1)" = "mbim.gs0" ] && [ -d /sys/class/net/mbim0 ]; then
+                setup_mbim_net >/dev/null 2>&1 || true
+            elif [ -x "$NCM_CTL" ]; then
+                sh "$NCM_CTL" reconcile >/dev/null 2>&1 || true
+            fi
+            log_mbim "Enabled RAW passthrough mode (0 mod, 0 block, ISP DNS only, pfifo_fast, agg_us=0)"
+            echo "OK|Raw Passthrough ON: ISP DNS only (IPv4+IPv6), 0 TTL/HL/TCPMSS rewrite, 0 DNAT, 0 drop filters, pfifo_fast, agg_us=0."
+            ;;
+        0|off|false)
+            printf '0\n' > "$RAW_MODE_FILE"
+            mbim_agg=$(get_mbim_agg_us)
+            [ -w "$MBIM_FUNC/agg_us" ] && echo "$mbim_agg" > "$MBIM_FUNC/agg_us" 2>/dev/null || true
+            [ -d /sys/class/net/mbim0 ] && tune_mbim_link >/dev/null 2>&1 || true
+            if [ -x "$NCM_CTL" ] && [ -d /sys/class/net/eth0 ]; then
+                sh "$NCM_CTL" set-qdisc "$(cat "$STATE_DIR/ncm_qdisc" 2>/dev/null || echo fq_codel)" >/dev/null 2>&1 || true
+            fi
+            log_mbim "Disabled RAW passthrough mode (restored normal tuning)"
+            echo "OK|Raw Passthrough OFF: restored normal USB tuning (agg_us=${mbim_agg}µs, fq_codel)."
+            ;;
+        *)
+            echo "ERROR|Usage: set-raw-mode <0|1>"
+            exit 1
+            ;;
+    esac
 }
 
 get_mbim_agg_us() {
@@ -265,8 +400,11 @@ resolve_active_cellular() {
     [ "$mtu" -lt 1280 ] && mtu=1280
     [ "$mtu" -gt 1500 ] && mtu=1500
 
-    [ -z "$dns1" ] && dns1="1.1.1.1"
-    [ -z "$dns2" ] && dns2="8.8.8.8"
+    # In Raw Passthrough mode, NEVER invent 1.1.1.1 / 8.8.8.8 fallback DNS — ISP DNS only!
+    if [ "$(is_raw_mode)" != "1" ]; then
+        [ -z "$dns1" ] && dns1="1.1.1.1"
+        [ -z "$dns2" ] && dns2="8.8.8.8"
+    fi
     [ -z "$apn" ] && apn="internet"
 
     printf '%s|%s|%s|%s|%s|%s|%s|%s|%s\n' "$up4" "$up6" "$mtu" "$subid" "$slot" "$apn" "$dns1" "$dns2" "$dns6"
@@ -403,7 +541,12 @@ untether_other_usb() {
 
 tune_mbim_link() {
     [ -d /sys/class/net/mbim0 ] || return 1
-    agg_us=$(get_mbim_agg_us)
+    raw_on=$(is_raw_mode)
+    if [ "$raw_on" = "1" ]; then
+        agg_us=0
+    else
+        agg_us=$(get_mbim_agg_us)
+    fi
     max_ntb=$(get_mbim_max_ntb)
     "$IP_BIN" link set dev mbim0 txqueuelen 2500 2>/dev/null || true
     for q in /sys/class/net/mbim0/queues/rx-*/rps_cpus /sys/class/net/mbim0/queues/tx-*/xps_cpus; do
@@ -413,10 +556,14 @@ tune_mbim_link() {
     [ -w "$MBIM_FUNC/max_ntb_size" ] && echo "$max_ntb" > "$MBIM_FUNC/max_ntb_size" 2>/dev/null || true
     if [ -x "$TC_BIN" ]; then
         cur_q=$("$TC_BIN" qdisc show dev mbim0 2>/dev/null)
-        case "$cur_q" in
-            *"qdisc fq_codel "*"limit 2048p"*"target 5ms"*) ;;
-            *) "$TC_BIN" qdisc replace dev mbim0 root fq_codel limit 2048 target 5ms interval 50ms quantum 1514 ecn 2>/dev/null || true ;;
-        esac
+        if [ "$raw_on" = "1" ]; then
+            printf '%s\n' "$cur_q" | grep -q 'qdisc pfifo_fast ' || "$TC_BIN" qdisc replace dev mbim0 root pfifo_fast 2>/dev/null || true
+        else
+            case "$cur_q" in
+                *"qdisc fq_codel "*"limit 2048p"*"target 5ms"*) ;;
+                *) "$TC_BIN" qdisc replace dev mbim0 root fq_codel limit 2048 target 5ms interval 50ms quantum 1514 ecn 2>/dev/null || true ;;
+            esac
+        fi
     fi
 }
 
@@ -462,11 +609,15 @@ setup_mbim_net() {
         "$IPT_BIN" -w 2 -I FORWARD 1 -i mbim0 -o swlan0 -m comment --comment "$TAG" -j ACCEPT 2>/dev/null || true
         "$IPT_BIN" -w 2 -I FORWARD 1 -i swlan0 -o mbim0 -m comment --comment "$TAG" -j ACCEPT 2>/dev/null || true
     fi
-    # TTL normalization for mbim0; add TCPMSS clamp only if no global/tetherctrl clamp exists
-    "$IPT_BIN" -w 2 -t mangle -I PREROUTING 1 -i mbim0 ! -d 224.0.0.0/4 -m comment --comment "$TAG" -j TTL --ttl-set 65 2>/dev/null || true
-    if ! "$IPT_BIN" -w 2 -t mangle -S FORWARD 2>/dev/null | grep -Fq 'TCPMSS'; then
-        "$IPT_BIN" -w 2 -t mangle -I FORWARD 1 -i mbim0 -p tcp --tcp-flags SYN,RST SYN -m comment --comment "$TAG" -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true
-        "$IPT_BIN" -w 2 -t mangle -I FORWARD 1 -o mbim0 -p tcp --tcp-flags SYN,RST SYN -m comment --comment "$TAG" -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true
+    if [ "$(is_raw_mode)" = "1" ]; then
+        clear_usb_interference_rules
+    else
+        # TTL normalization for mbim0; add TCPMSS clamp only if no global/tetherctrl clamp exists
+        "$IPT_BIN" -w 2 -t mangle -I PREROUTING 1 -i mbim0 ! -d 224.0.0.0/4 -m comment --comment "$TAG" -j TTL --ttl-set 65 2>/dev/null || true
+        if ! "$IPT_BIN" -w 2 -t mangle -S FORWARD 2>/dev/null | grep -Fq 'TCPMSS'; then
+            "$IPT_BIN" -w 2 -t mangle -I FORWARD 1 -i mbim0 -p tcp --tcp-flags SYN,RST SYN -m comment --comment "$TAG" -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true
+            "$IPT_BIN" -w 2 -t mangle -I FORWARD 1 -o mbim0 -p tcp --tcp-flags SYN,RST SYN -m comment --comment "$TAG" -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true
+        fi
     fi
     ensure_mbim_rules "$up4" "$up6"
 
@@ -782,7 +933,8 @@ case "${1:-status}" in
     set-ext-ver) shift; cmd_set_ext_ver "$@" ;;
     set-agg-us) shift; cmd_set_agg_us "$@" ;;
     set-max-ntb) shift; cmd_set_max_ntb "$@" ;;
+    set-raw-mode) shift; cmd_set_raw_mode "$@" ;;
     reset-sms-sync) cmd_reset_sms_sync ;;
     status) cmd_status ;;
-    *) echo "Usage: $0 {status|enable|disable|stop|cleanup|reconcile|set-ext-ver|set-agg-us|set-max-ntb|reset-sms-sync}"; exit 1 ;;
+    *) echo "Usage: $0 {status|enable|disable|stop|cleanup|reconcile|set-ext-ver|set-agg-us|set-max-ntb|set-raw-mode|reset-sms-sync}"; exit 1 ;;
 esac

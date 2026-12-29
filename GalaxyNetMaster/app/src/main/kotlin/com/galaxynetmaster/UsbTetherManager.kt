@@ -6,6 +6,12 @@ import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicBoolean
 
 data class UsbNcmStatus(
+    val rawPassthrough: Boolean = false,
+    val dnsDnatRules: Int = 0,
+    val mangleModRules: Int = 0,
+    val blockFilterRules: Int = 0,
+    val ipv4OnlyBlock: Boolean = false,
+    val mbimQdisc: String = "",
     val preferredProtocol: String = "RNDIS",
     val mode: String = "RNDIS",
     val f1: String = "",
@@ -86,6 +92,12 @@ object UsbTetherManager {
             if (i <= 0) null else line.substring(0, i).trim() to line.substring(i + 1).trim()
         }.toMap()
         UsbNcmStatus(
+            rawPassthrough = m["raw_passthrough"] == "1",
+            dnsDnatRules = m["dns_dnat_rules"]?.toIntOrNull() ?: 0,
+            mangleModRules = m["mangle_mod_rules"]?.toIntOrNull() ?: 0,
+            blockFilterRules = m["block_filter_rules"]?.toIntOrNull() ?: 0,
+            ipv4OnlyBlock = m["ipv4_only_block"] == "1",
+            mbimQdisc = m["mbim_qdisc"].orEmpty(),
             preferredProtocol = m["preferred_protocol"].orEmpty().ifBlank {
                 when {
                     m["mbim_persist"] == "1" -> "MBIM"
@@ -242,6 +254,15 @@ object UsbTetherManager {
             "[ -x '$MBIM_CTL' ] || { echo 'ERROR|gnm_usb_mbim_ctl.sh missing.'; exit 2; }; sh '$MBIM_CTL' reset-sms-sync"
         )
         parseCtlMsg(res, "MBIM SMS reset returned exit ${res.exitCode}.")
+    }
+
+    suspend fun setRawPassthrough(enable: Boolean): String = withContext(Dispatchers.IO) {
+        val v = if (enable) "1" else "0"
+        val res = RootShell.run(
+            "[ -x '$MBIM_CTL' ] || { echo 'ERROR|gnm_usb_mbim_ctl.sh missing.'; exit 2; }; sh '$MBIM_CTL' set-raw-mode $v",
+            timeoutSecs = 25
+        )
+        parseCtlMsg(res, "Raw passthrough toggle returned exit ${res.exitCode}.")
     }
 
     suspend fun setRndisTuning(dlPkt: Int, ulPkt: Int, gso: Boolean, qmult: Int): String = withContext(Dispatchers.IO) {
