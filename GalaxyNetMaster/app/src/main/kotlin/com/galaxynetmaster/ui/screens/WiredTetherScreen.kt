@@ -677,6 +677,46 @@ fun WiredTetherScreen() {
                         )
                     }
                 }
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            "Kernel dpmaif/ccmni → NCM Fast-Path (v62)",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = TextPrimary
+                        )
+                        Text(
+                            if (ncmStatus.ncmFpSupported)
+                                "Pkts: ${ncmStatus.ncmFpPkts} · Fallback: ${ncmStatus.ncmFpFallback} (auto-resolves eth0 client MAC via ARP)"
+                            else
+                                "Requires v62+ kernel (ncm.gs0/fastpath)",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TextSecondary
+                        )
+                    }
+                    Switch(
+                        checked = ncmStatus.ncmFastpath,
+                        enabled = !ncmSwitching && ncmStatus.ncmFpSupported,
+                        onCheckedChange = { en ->
+                            coroutineScope.launch {
+                                ncmSwitching = true
+                                actionMsg = UsbTetherManager.setNcmFastpath(en)
+                                refresh()
+                                ncmSwitching = false
+                            }
+                        },
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = Color.White,
+                            checkedTrackColor = Success,
+                            uncheckedTrackColor = DarkCardBorder
+                        )
+                    )
+                }
             }
         }
 

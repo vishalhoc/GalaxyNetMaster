@@ -108,6 +108,21 @@ cmd_set_max_ntb() {
     echo "OK|NCM max NTB size set to ${val} bytes."
 }
 
+cmd_set_fastpath() {
+    val=$(printf '%s' "$1" | tr -dc '0-9')
+    case "$val" in
+        0|1) ;;
+        *) echo "ERROR|Invalid fastpath ($1). Choose 0 or 1."; exit 1 ;;
+    esac
+    if [ ! -w "$NCM_FUNC/fastpath" ]; then
+        echo "ERROR|Kernel does not expose $NCM_FUNC/fastpath (requires v62+ kernel)."
+        exit 1
+    fi
+    echo "$val" > "$NCM_FUNC/fastpath" 2>/dev/null || { echo "ERROR|Failed writing fastpath=$val"; exit 1; }
+    log_ncm "Set ncm fastpath=$val"
+    echo "OK|NCM dpmaif/ccmni fast-path set to $val (live)."
+}
+
 cmd_set_qdisc() {
     val=$(printf '%s' "$1" | tr -d ' \r\n')
     case "$val" in
@@ -851,6 +866,11 @@ cmd_status() {
     [ -z "$mbim_fp" ] && mbim_fp=0
     mbim_fp_pkts=$(sed -n 's/^pkts=//p' "$MBIM_FUNC/fastpath_stats" 2>/dev/null | tr -dc '0-9')
     mbim_fp_fb=$(sed -n 's/^fallback=//p' "$MBIM_FUNC/fastpath_stats" 2>/dev/null | tr -dc '0-9')
+    ncm_fp_supported=0; [ -w "$NCM_FUNC/fastpath" ] && ncm_fp_supported=1
+    ncm_fp=$(cat "$NCM_FUNC/fastpath" 2>/dev/null | tr -dc '0-9')
+    [ -z "$ncm_fp" ] && ncm_fp=0
+    ncm_fp_pkts=$(sed -n 's/^pkts=//p' "$NCM_FUNC/fastpath_stats" 2>/dev/null | tr -dc '0-9')
+    ncm_fp_fb=$(sed -n 's/^fallback=//p' "$NCM_FUNC/fastpath_stats" 2>/dev/null | tr -dc '0-9')
 
     emit raw_passthrough "$raw_mode"
     emit dns_dnat_rules "${dnat_cnt:-0}"
@@ -862,6 +882,10 @@ cmd_status() {
     emit mbim_fastpath "$mbim_fp"
     emit mbim_fp_pkts "${mbim_fp_pkts:-0}"
     emit mbim_fp_fallback "${mbim_fp_fb:-0}"
+    emit ncm_fp_supported "$ncm_fp_supported"
+    emit ncm_fastpath "$ncm_fp"
+    emit ncm_fp_pkts "${ncm_fp_pkts:-0}"
+    emit ncm_fp_fallback "${ncm_fp_fb:-0}"
     emit preferred_protocol "$pref_proto"
     emit mode "$mode"
     emit f1 "$f1"
@@ -918,7 +942,8 @@ case "${1:-status}" in
     set-agg-us) shift; cmd_set_agg_us "$@" ;;
     set-max-ntb) shift; cmd_set_max_ntb "$@" ;;
     set-qdisc) shift; cmd_set_qdisc "$@" ;;
+    set-fastpath) shift; cmd_set_fastpath "$@" ;;
     set-raw-mode) shift; sh /data/adb/modules/galaxy_suite_companion/system/bin/gnm_usb_mbim_ctl.sh set-raw-mode "$@" ;;
     status) cmd_status ;;
-    *) echo "Usage: $0 {status|enable|disable|stop|cleanup|reconcile|set-qmult|set-agg-us|set-max-ntb|set-qdisc|set-raw-mode}"; exit 1 ;;
+    *) echo "Usage: $0 {status|enable|disable|stop|cleanup|reconcile|set-qmult|set-agg-us|set-max-ntb|set-qdisc|set-fastpath|set-raw-mode}"; exit 1 ;;
 esac

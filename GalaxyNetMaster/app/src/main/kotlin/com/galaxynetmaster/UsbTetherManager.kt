@@ -16,6 +16,10 @@ data class UsbNcmStatus(
     val mbimFastpath: Boolean = false,
     val mbimFpPkts: Long = 0,
     val mbimFpFallback: Long = 0,
+    val ncmFpSupported: Boolean = false,
+    val ncmFastpath: Boolean = false,
+    val ncmFpPkts: Long = 0,
+    val ncmFpFallback: Long = 0,
     val preferredProtocol: String = "RNDIS",
     val mode: String = "RNDIS",
     val f1: String = "",
@@ -106,6 +110,10 @@ object UsbTetherManager {
             mbimFastpath = m["mbim_fastpath"] == "1",
             mbimFpPkts = m["mbim_fp_pkts"]?.toLongOrNull() ?: 0L,
             mbimFpFallback = m["mbim_fp_fallback"]?.toLongOrNull() ?: 0L,
+            ncmFpSupported = m["ncm_fp_supported"] == "1",
+            ncmFastpath = m["ncm_fastpath"] == "1",
+            ncmFpPkts = m["ncm_fp_pkts"]?.toLongOrNull() ?: 0L,
+            ncmFpFallback = m["ncm_fp_fallback"]?.toLongOrNull() ?: 0L,
             preferredProtocol = m["preferred_protocol"].orEmpty().ifBlank {
                 when {
                     m["mbim_persist"] == "1" -> "MBIM"
@@ -279,6 +287,14 @@ object UsbTetherManager {
             "[ -x '$MBIM_CTL' ] || { echo 'ERROR|gnm_usb_mbim_ctl.sh missing.'; exit 2; }; sh '$MBIM_CTL' set-fastpath $v"
         )
         parseCtlMsg(res, "MBIM fast-path toggle returned exit ${res.exitCode}.")
+    }
+
+    suspend fun setNcmFastpath(enable: Boolean): String = withContext(Dispatchers.IO) {
+        val v = if (enable) "1" else "0"
+        val res = RootShell.run(
+            "[ -x '$NCM_CTL' ] || { echo 'ERROR|gnm_usb_ncm_ctl.sh missing.'; exit 2; }; sh '$NCM_CTL' set-fastpath $v"
+        )
+        parseCtlMsg(res, "NCM fast-path toggle returned exit ${res.exitCode}.")
     }
 
     suspend fun setRndisTuning(dlPkt: Int, ulPkt: Int, gso: Boolean, qmult: Int): String = withContext(Dispatchers.IO) {
