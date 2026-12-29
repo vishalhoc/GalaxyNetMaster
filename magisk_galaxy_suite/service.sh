@@ -839,6 +839,8 @@ reconcile_multi_device_aqm() {
         done
     fi
     # Keep hop_limit=64 on any newly created cellular/tether interface and re-verify GNM_HL + tc egress TTL/HL clamp
+    # unless Raw Passthrough mode is active!
+    if [ "$(cat "$ETH_STATE/usb_raw_passthrough" 2>/dev/null | tr -d ' \r\n')" != "1" ]; then
     for hl_file in /proc/sys/net/ipv6/conf/*/hop_limit; do
         case "$hl_file" in
             */rmnet*/hop_limit|*/v4-rmnet*/hop_limit|*/swlan*/hop_limit|*/rndis*/hop_limit|*/mbim*/hop_limit|*/eth0/hop_limit|*/ccmni*/hop_limit)
@@ -848,6 +850,7 @@ reconcile_multi_device_aqm() {
     done
     ip6tables -w 2 -t mangle -C POSTROUTING -j GNM_HL 2>/dev/null || setup_gnm_hl_chain
     apply_egress_ttl_hl_tc
+    fi
     # Protect TCP buffers from ConnectivityService shrinking tcp_wmem max down to 1 MB unless user saved custom socket tuning
     if should_apply_profile_group conntrack_buffers && [ ! -f "$ETH_STATE/packet_optimizer/socket_custom" ]; then
         cur_wmax=$(sysctl -n net.ipv4.tcp_wmem 2>/dev/null | awk '{print $3}')

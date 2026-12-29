@@ -209,13 +209,17 @@ cmd_set_raw_mode() {
         0|off|false)
             printf '0\n' > "$RAW_MODE_FILE"
             mbim_agg=$(get_mbim_agg_us)
+            ncm_agg=$(cat "$STATE_DIR/ncm_agg_us" 2>/dev/null | tr -dc '0-9')
+            [ -z "$ncm_agg" ] && ncm_agg=500
+            [ "$ncm_agg" -gt 10000 ] && ncm_agg=500
             [ -w "$MBIM_FUNC/agg_us" ] && echo "$mbim_agg" > "$MBIM_FUNC/agg_us" 2>/dev/null || true
+            [ -w "$GADGET/functions/ncm.gs0/agg_us" ] && echo "$ncm_agg" > "$GADGET/functions/ncm.gs0/agg_us" 2>/dev/null || true
             [ -d /sys/class/net/mbim0 ] && tune_mbim_link >/dev/null 2>&1 || true
             if [ -x "$NCM_CTL" ] && [ -d /sys/class/net/eth0 ]; then
                 sh "$NCM_CTL" set-qdisc "$(cat "$STATE_DIR/ncm_qdisc" 2>/dev/null || echo fq_codel)" >/dev/null 2>&1 || true
             fi
-            log_mbim "Disabled RAW passthrough mode (restored normal tuning)"
-            echo "OK|Raw Passthrough OFF: restored normal USB tuning (agg_us=${mbim_agg}µs, fq_codel)."
+            log_mbim "Disabled RAW passthrough mode (restored mbim_agg_us=$mbim_agg ncm_agg_us=$ncm_agg)"
+            echo "OK|Raw Passthrough OFF: restored USB tuning (mbim agg_us=${mbim_agg}µs, ncm agg_us=${ncm_agg}µs, fq_codel)."
             ;;
         *)
             echo "ERROR|Usage: set-raw-mode <0|1>"

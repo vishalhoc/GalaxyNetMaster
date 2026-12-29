@@ -66,8 +66,8 @@ get_ncm_qmult() {
 get_ncm_agg_us() {
     v=$(cat "$NCM_AGG_FILE" 2>/dev/null | tr -dc '0-9')
     case "$v" in
-        '' ) echo "2000" ;;
-        * ) [ "$v" -le 10000 ] && echo "$v" || echo "2000" ;;
+        '' ) echo "500" ;;
+        * ) [ "$v" -le 10000 ] && echo "$v" || echo "500" ;;
     esac
 }
 
