@@ -1,0 +1,16 @@
+#!/system/bin/sh
+# Persistent GalaxyNetMaster Wi-Fi tuning (safe, non-destructive)
+# Isolates wlan0 IRQ/threads on CPUs 4-5 (away from DPMAIF=CPU7 and USB=CPU6)
+[ -w /proc/irq/224/smp_affinity_list ] && echo 5 > /proc/irq/224/smp_affinity_list 2>/dev/null || true
+for nm in main_thread hif_thread rx_thread; do
+  p=$(ps -A | awk -v n="[$nm]" '$NF==n {print $2; exit}')
+  [ -n "$p" ] && taskset -p 30 "$p" >/dev/null 2>&1 || true
+done
+[ -w /proc/net/wlan/autoPerfCfg ] && echo "ForceEnable:1" > /proc/net/wlan/autoPerfCfg 2>/dev/null || true
+for iface in wlan0 swlan0; do
+  if [ -d "/sys/class/net/$iface" ]; then
+    ip link set dev "$iface" txqueuelen 2500 2>/dev/null || true
+  fi
+done
+command -v iw >/dev/null 2>&1 && iw dev wlan0 set power_save off 2>/dev/null || true
+exit 0
