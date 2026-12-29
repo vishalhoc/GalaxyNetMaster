@@ -526,8 +526,8 @@ cmd_enable() {
     printf 'NCM\n' > "$PREF_PROTO_FILE"
     printf '1\n' > "$FLAG_FILE"
 
-    # If already on ncm.gs0 and interface exists, ensure eth0 name + native Android tether + tuning
-    if [ "$(get_active_f1)" = "ncm.gs0" ]; then
+    # If already on ncm.gs0, UDC is bound, and interface exists, ensure eth0 name + native Android tether + tuning
+    if [ "$(get_active_f1)" = "ncm.gs0" ] && [ -n "$(cat "$GADGET/UDC" 2>/dev/null | tr -d '\r\n ')" ]; then
         ncm_if=$(get_ncm_iface || true)
         if [ -n "$ncm_if" ]; then
             ncm_if=$(ensure_eth0_name "$ncm_if")
