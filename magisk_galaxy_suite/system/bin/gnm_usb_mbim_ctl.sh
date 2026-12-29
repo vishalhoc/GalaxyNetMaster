@@ -310,6 +310,23 @@ cmd_set_max_ntb() {
     echo "OK|MBIM max NTB size set to ${val} bytes (live)."
 }
 
+cmd_set_fastpath() {
+    val=$(printf '%s' "$1" | tr -d ' \r\n')
+    case "$val" in
+        1|on|true) val=1 ;;
+        0|off|false) val=0 ;;
+        *) echo "ERROR|Usage: set-fastpath <0|1>"; exit 1 ;;
+    esac
+    if [ ! -w "$MBIM_FUNC/fastpath" ]; then
+        echo "ERROR|Kernel does not expose mbim.gs0/fastpath (requires v61+)."
+        exit 2
+    fi
+    echo "$val" > "$MBIM_FUNC/fastpath" 2>/dev/null || { echo "ERROR|Failed writing mbim.gs0/fastpath."; exit 3; }
+    printf '%s\n' "$val" > "$STATE_DIR/mbim_fastpath"
+    log_mbim "Set mbim.gs0/fastpath=$val"
+    echo "OK|MBIM dpmaif/ccmni fast-path set to $val (live)."
+}
+
 cmd_reset_sms_sync() {
     rm -f "$MBIM_LAST_SMS_FILE"
     echo "OK|MBIM SMS high-water mark cleared; re-initializes on next SMS check."
@@ -938,7 +955,8 @@ case "${1:-status}" in
     set-agg-us) shift; cmd_set_agg_us "$@" ;;
     set-max-ntb) shift; cmd_set_max_ntb "$@" ;;
     set-raw-mode) shift; cmd_set_raw_mode "$@" ;;
+    set-fastpath) shift; cmd_set_fastpath "$@" ;;
     reset-sms-sync) cmd_reset_sms_sync ;;
     status) cmd_status ;;
-    *) echo "Usage: $0 {status|enable|disable|stop|cleanup|reconcile|set-ext-ver|set-agg-us|set-max-ntb|set-raw-mode|reset-sms-sync}"; exit 1 ;;
+    *) echo "Usage: $0 {status|enable|disable|stop|cleanup|reconcile|set-ext-ver|set-agg-us|set-max-ntb|set-raw-mode|set-fastpath|reset-sms-sync}"; exit 1 ;;
 esac

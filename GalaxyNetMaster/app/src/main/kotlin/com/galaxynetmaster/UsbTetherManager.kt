@@ -12,6 +12,10 @@ data class UsbNcmStatus(
     val blockFilterRules: Int = 0,
     val ipv4OnlyBlock: Boolean = false,
     val mbimQdisc: String = "",
+    val mbimFpSupported: Boolean = false,
+    val mbimFastpath: Boolean = false,
+    val mbimFpPkts: Long = 0,
+    val mbimFpFallback: Long = 0,
     val preferredProtocol: String = "RNDIS",
     val mode: String = "RNDIS",
     val f1: String = "",
@@ -98,6 +102,10 @@ object UsbTetherManager {
             blockFilterRules = m["block_filter_rules"]?.toIntOrNull() ?: 0,
             ipv4OnlyBlock = m["ipv4_only_block"] == "1",
             mbimQdisc = m["mbim_qdisc"].orEmpty(),
+            mbimFpSupported = m["mbim_fp_supported"] == "1",
+            mbimFastpath = m["mbim_fastpath"] == "1",
+            mbimFpPkts = m["mbim_fp_pkts"]?.toLongOrNull() ?: 0L,
+            mbimFpFallback = m["mbim_fp_fallback"]?.toLongOrNull() ?: 0L,
             preferredProtocol = m["preferred_protocol"].orEmpty().ifBlank {
                 when {
                     m["mbim_persist"] == "1" -> "MBIM"
@@ -263,6 +271,14 @@ object UsbTetherManager {
             timeoutSecs = 25
         )
         parseCtlMsg(res, "Raw passthrough toggle returned exit ${res.exitCode}.")
+    }
+
+    suspend fun setMbimFastpath(enable: Boolean): String = withContext(Dispatchers.IO) {
+        val v = if (enable) "1" else "0"
+        val res = RootShell.run(
+            "[ -x '$MBIM_CTL' ] || { echo 'ERROR|gnm_usb_mbim_ctl.sh missing.'; exit 2; }; sh '$MBIM_CTL' set-fastpath $v"
+        )
+        parseCtlMsg(res, "MBIM fast-path toggle returned exit ${res.exitCode}.")
     }
 
     suspend fun setRndisTuning(dlPkt: Int, ulPkt: Int, gso: Boolean, qmult: Int): String = withContext(Dispatchers.IO) {

@@ -846,6 +846,11 @@ cmd_status() {
     [ -z "$v4only_blk" ] && v4only_blk=0
     mbim_qdisc=""
     [ -x "$TC_BIN" ] && [ -d /sys/class/net/mbim0 ] && mbim_qdisc=$("$TC_BIN" qdisc show dev mbim0 2>/dev/null | awk '{print $2; exit}')
+    mbim_fp_supported=0; [ -w "$MBIM_FUNC/fastpath" ] && mbim_fp_supported=1
+    mbim_fp=$(cat "$MBIM_FUNC/fastpath" 2>/dev/null | tr -dc '0-9')
+    [ -z "$mbim_fp" ] && mbim_fp=0
+    mbim_fp_pkts=$(sed -n 's/^pkts=//p' "$MBIM_FUNC/fastpath_stats" 2>/dev/null | tr -dc '0-9')
+    mbim_fp_fb=$(sed -n 's/^fallback=//p' "$MBIM_FUNC/fastpath_stats" 2>/dev/null | tr -dc '0-9')
 
     emit raw_passthrough "$raw_mode"
     emit dns_dnat_rules "${dnat_cnt:-0}"
@@ -853,6 +858,10 @@ cmd_status() {
     emit block_filter_rules "${blk_cnt:-0}"
     emit ipv4_only_block "$v4only_blk"
     emit mbim_qdisc "$mbim_qdisc"
+    emit mbim_fp_supported "$mbim_fp_supported"
+    emit mbim_fastpath "$mbim_fp"
+    emit mbim_fp_pkts "${mbim_fp_pkts:-0}"
+    emit mbim_fp_fallback "${mbim_fp_fb:-0}"
     emit preferred_protocol "$pref_proto"
     emit mode "$mode"
     emit f1 "$f1"

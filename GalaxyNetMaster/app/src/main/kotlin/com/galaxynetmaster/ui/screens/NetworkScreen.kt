@@ -47,6 +47,8 @@ fun NetworkScreen() {
     var selectedPingIface by remember { mutableStateOf("Default") }
     var pingOutput by remember { mutableStateOf("") }
     var actionMsg by remember { mutableStateOf("") }
+    var volteStatus by remember { mutableStateOf(NetMgr.VolteStatus()) }
+    var volteSwitching by remember { mutableStateOf(false) }
     var loading by remember { mutableStateOf(true) }
     var pinging by remember { mutableStateOf(false) }
     var applyingDns by remember { mutableStateOf(false) }
@@ -60,12 +62,14 @@ fun NetworkScreen() {
             interfaces = scan.interfaces
             scanError = scan.error
             currentDns = NetMgr.getDns()
+            volteStatus = NetMgr.getVolteStatus()
             loading = false
         }
     }
 
     LifecycleAwareEffect(Unit) {
         currentDns = NetMgr.getDns()
+        volteStatus = NetMgr.getVolteStatus()
         while (true) {
             val scan = NetMgr.getDetailedInterfaceScan()
             interfaces = scan.interfaces
@@ -412,6 +416,67 @@ fun NetworkScreen() {
                         }
                     }
                 }
+            }
+        }
+
+        // VoLTE / IMS (rmnet1) Control Card
+        SectionCard(
+            title = "VoLTE / IMS (rmnet1)",
+            icon = Icons.Filled.PhoneInTalk,
+            subtitle = "Turn off rmnet1 & VoLTE/ViLTE anytime (voice falls back to 2G/3G CS)",
+            badge = {
+                StatusPill(
+                    label = if (volteStatus.enabled) "VOLTE ON" else "VOLTE OFF",
+                    active = volteStatus.enabled,
+                    activeColor = if (volteStatus.rmnet1Up) Success else Warning
+                )
+            }
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        if (volteStatus.enabled) "IMS / VoLTE Active" else "VoLTE Disabled (CS Voice)",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = if (volteStatus.enabled) Success else Warning
+                    )
+                    Text(
+                        "rmnet1: ${if (volteStatus.rmnet1Up) "UP" else "DOWN"}${if (volteStatus.rmnet1Ip6.isNotBlank()) " · ${volteStatus.rmnet1Ip6}" else ""}",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = FontFamily.Monospace,
+                        color = TextSecondary
+                    )
+                    Text(
+                        "Sets Samsung voicecall_type=${if (volteStatus.enabled) "0" else "1"} + MTK/DBG VoLTE props and brings rmnet1 ${if (volteStatus.enabled) "up" else "down"}.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TextTertiary
+                    )
+                }
+                Spacer(Modifier.width(10.dp))
+                Switch(
+                    checked = volteStatus.enabled,
+                    enabled = !volteSwitching,
+                    onCheckedChange = { enable ->
+                        coroutineScope.launch {
+                            volteSwitching = true
+                            actionMsg = NetMgr.setVolteEnabled(enable)
+                            delay(1000)
+                            volteStatus = NetMgr.getVolteStatus()
+                            val scan = NetMgr.getDetailedInterfaceScan()
+                            interfaces = scan.interfaces
+                            volteSwitching = false
+                        }
+                    },
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = Color.White,
+                        checkedTrackColor = Success,
+                        uncheckedTrackColor = DarkCardBorder
+                    )
+                )
             }
         }
 

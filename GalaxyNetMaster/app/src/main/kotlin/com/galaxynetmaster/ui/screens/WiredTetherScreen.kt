@@ -549,6 +549,46 @@ fun WiredTetherScreen() {
                     }
                 }
                 Spacer(Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            "Kernel dpmaif/ccmni → MBIM Fast-Path (v61)",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = TextPrimary
+                        )
+                        Text(
+                            if (ncmStatus.mbimFpSupported)
+                                "Pkts: ${ncmStatus.mbimFpPkts} · Fallback: ${ncmStatus.mbimFpFallback} (skips GRO/netfilter for 10.188.0.2)"
+                            else
+                                "Requires v61+ kernel (mbim.gs0/fastpath)",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TextSecondary
+                        )
+                    }
+                    Switch(
+                        checked = ncmStatus.mbimFastpath,
+                        enabled = !ncmSwitching && ncmStatus.mbimFpSupported,
+                        onCheckedChange = { en ->
+                            coroutineScope.launch {
+                                ncmSwitching = true
+                                actionMsg = UsbTetherManager.setMbimFastpath(en)
+                                refresh()
+                                ncmSwitching = false
+                            }
+                        },
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = Color.White,
+                            checkedTrackColor = Success,
+                            uncheckedTrackColor = DarkCardBorder
+                        )
+                    )
+                }
+                Spacer(Modifier.height(6.dp))
                 OutlinedButton(
                     onClick = {
                         coroutineScope.launch {

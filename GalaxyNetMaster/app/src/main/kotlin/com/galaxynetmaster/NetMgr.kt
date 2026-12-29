@@ -461,4 +461,70 @@ object NetMgr {
     suspend fun getBandwidth(): String = withContext(Dispatchers.IO) {
         RootShell.run("cat /proc/net/dev 2>/dev/null | grep -E 'rmnet|eth|swlan|wlan|rndis'").stdout
     }
+
+    data class VolteStatus(
+        val enabled: Boolean = true,
+        val rmnet1Up: Boolean = false,
+        val rmnet1Ip6: String = "",
+        val voicecallType: Int = 0
+    )
+
+    suspend fun getVolteStatus(): VolteStatus = withContext(Dispatchers.IO) {
+        val raw = RootShell.run(
+            """
+            vt=${'$'}(settings get system voicecall_type 2>/dev/null | tr -dc '0-9')
+            mtk=${'$'}(getprop persist.vendor.mtk.volte.enable 2>/dev/null | tr -dc '0-9')
+            dbg=${'$'}(getprop persist.dbg.ims_volte_enable 2>/dev/null | tr -dc '0-9')
+            up=0
+            /system/bin/ip link show dev rmnet1 2>/dev/null | grep -q '<[^>]*UP' && up=1
+            ip6=${'$'}(/system/bin/ip -6 addr show dev rmnet1 scope global 2>/dev/null | awk '/inet6 /{print ${'$'}2}' | head -n 1)
+            echo "vt=${'$'}{vt:-0}|mtk=${'$'}{mtk:-1}|dbg=${'$'}{dbg:-1}|up=${'$'}up|ip6=${'$'}ip6"
+            """.trimIndent()
+        ).stdout.trim()
+        val m = raw.split('|').mapNotNull {
+            val i = it.indexOf('=')
+            if (i <= 0) null else it.substring(0, i) to it.substring(i + 1)
+        }.toMap()
+        val vt = m["vt"]?.toIntOrNull() ?: 0
+        val up = m["up"] == "1"
+        val enabled = vt == 0 && (m["mtk"] != "0" || up)
+        VolteStatus(
+            enabled = enabled,
+            rmnet1Up = up,
+            rmnet1Ip6 = m["ip6"].orEmpty(),
+            voicecallType = vt
+        )
+    }
+
+    suspend fun setVolteEnabled(enable: Boolean): String = withContext(Dispatchers.IO) {
+        val vt = if (enable) "0" else "1" // Samsung One UI: 0 = VoLTE ON, 1 = CS voice (VoLTE OFF)
+        val flag = if (enable) "1" else "0"
+        val linkCmd = if (enable) {
+            "/system/bin/ip link set dev rmnet1 up 2>/dev/null || true"
+        } else {
+            "/system/bin/ip link set dev rmnet1 down 2>/dev/null || true"
+        }
+        val res = RootShell.run(
+            """
+            settings put system voicecall_type $vt 2>/dev/null || true
+            settings put system voicecall_type2 $vt 2>/dev/null || true
+            settings put system prefered_ims_call $flag 2>/dev/null || true
+            resetprop persist.dbg.ims_volte_enable $flag 2>/dev/null || setprop persist.dbg.ims_volte_enable $flag 2>/dev/null || true
+            resetprop persist.dbg.volte_avail_ovr $flag 2>/dev/null || setprop persist.dbg.volte_avail_ovr $flag 2>/dev/null || true
+            resetprop persist.vendor.mtk.volte.enable $flag 2>/dev/null || setprop persist.vendor.mtk.volte.enable $flag 2>/dev/null || true
+            resetprop persist.vendor.mtk.vilte.enable $flag 2>/dev/null || setprop persist.vendor.mtk.vilte.enable $flag 2>/dev/null || true
+            resetprop persist.vendor.radio.volte_enabled $flag 2>/dev/null || setprop persist.vendor.radio.volte_enabled $flag 2>/dev/null || true
+            resetprop persist.vendor.radio.vilte_enabled $flag 2>/dev/null || setprop persist.vendor.radio.vilte_enabled $flag 2>/dev/null || true
+            $linkCmd
+            echo "OK"
+            """.trimIndent(),
+            timeoutSecs = 20
+        )
+        if (res.output.contains("OK")) {
+            if (enable) "VoLTE / IMS (rmnet1) enabled. Toggle Airplane Mode once if IMS takes a few seconds to re-register."
+            else "VoLTE / IMS (rmnet1) disabled (voice falls back to 2G/3G CS). Toggle Airplane Mode once if the carrier re-brings rmnet1 up."
+        } else {
+            "Failed to update VoLTE/rmnet1: ${res.stderr.ifBlank { res.output }}"
+        }
+    }
 }
