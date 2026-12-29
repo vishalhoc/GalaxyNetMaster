@@ -491,7 +491,8 @@ restore_rndis_gadget() {
 lock_acquire() {
     if [ -f "$LOCK_FILE" ]; then
         lpid=$(cat "$LOCK_FILE" 2>/dev/null | tr -dc '0-9')
-        if [ -n "$lpid" ] && kill -0 "$lpid" 2>/dev/null; then
+        if [ -n "$lpid" ] && kill -0 "$lpid" 2>/dev/null && \
+           tr '\0' ' ' < "/proc/$lpid/cmdline" 2>/dev/null | grep -q 'gnm_usb_ncm_ctl'; then
             return 1
         fi
     fi

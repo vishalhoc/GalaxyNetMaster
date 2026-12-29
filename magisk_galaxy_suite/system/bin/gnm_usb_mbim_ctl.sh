@@ -63,7 +63,10 @@ log_mbim() {
 lock_acquire() {
     if [ -f "$LOCK_FILE" ]; then
         lpid=$(cat "$LOCK_FILE" 2>/dev/null | tr -dc '0-9')
-        [ -n "$lpid" ] && kill -0 "$lpid" 2>/dev/null && return 1
+        if [ -n "$lpid" ] && kill -0 "$lpid" 2>/dev/null && \
+           tr '\0' ' ' < "/proc/$lpid/cmdline" 2>/dev/null | grep -q 'gnm_usb_mbim_ctl'; then
+            return 1
+        fi
     fi
     echo "$$" > "$LOCK_FILE" 2>/dev/null || true
     return 0
