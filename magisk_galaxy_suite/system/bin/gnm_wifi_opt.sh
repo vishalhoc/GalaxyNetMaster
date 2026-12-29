@@ -6,7 +6,8 @@ for nm in main_thread hif_thread rx_thread; do
   p=$(ps -A | awk -v n="[$nm]" '$NF==n {print $2; exit}')
   [ -n "$p" ] && taskset -p 30 "$p" >/dev/null 2>&1 || true
 done
-[ -w /proc/net/wlan/autoPerfCfg ] && echo "ForceEnable:1" > /proc/net/wlan/autoPerfCfg 2>/dev/null || true
+# Note: autoPerfCfg ForceEnable:1 caused Wake cmd overflow (112x); leave default dynamic!
+[ -w /proc/net/wlan/autoPerfCfg ] && echo "ForceEnable:0" > /proc/net/wlan/autoPerfCfg 2>/dev/null || true
 for iface in wlan0 swlan0; do
   if [ -d "/sys/class/net/$iface" ]; then
     ip link set dev "$iface" txqueuelen 2500 2>/dev/null || true
