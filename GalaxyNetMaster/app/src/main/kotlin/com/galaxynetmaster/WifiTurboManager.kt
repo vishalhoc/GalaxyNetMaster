@@ -41,7 +41,7 @@ object WifiTurboManager {
         val isSwlanUp = RootShell.run("ip link show swlan0 2>/dev/null | grep -q 'UP' && echo '1' || echo '0'").stdout.trim() == "1"
         val isVht80 = ap5gBw || (isSwlanUp && qam)
 
-        val isUsb = RootShell.run("ip link show rndis0 2>/dev/null | grep -q 'UP' && echo '1' || (ip link show usb0 2>/dev/null | grep -q 'UP' && echo '1' || echo '0')").stdout.trim() == "1"
+        val isUsb = RootShell.run("ip link show mbim0 2>/dev/null | grep -q 'UP' && echo '1' || (ip link show rndis0 2>/dev/null | grep -q 'UP' && echo '1' || (ip link show usb0 2>/dev/null | grep -q 'UP' && echo '1' || ([ \"\$(cat /data/adb/galaxy_suite_companion/usb_ncm_mode 2>/dev/null)\" = '1' ] && ip link show eth0 2>/dev/null | grep -q 'UP' && echo '1' || echo '0')))").stdout.trim() == "1"
 
         val bwStr = if (isVht80) "80 MHz VHT80 (Channel 149)" else "20 MHz Stock"
         val speedStr = if (isVht80) "433.3 / 866.7 Mbps (PHY Link Rate)" else "72.2 / 86.7 Mbps"
@@ -178,48 +178,7 @@ object WifiTurboManager {
         RootShell.run(script).stdout
     }
 
-    suspend fun setUsbTethering(enable: Boolean): String = withContext(Dispatchers.IO) {
-        if (enable) {
-            val script = """
-                # 1. Set USB Gadget function to RNDIS
-                svc usb setFunctions rndis 2>/dev/null || setprop sys.usb.config rndis,adb 2>/dev/null
-                sleep 1
-                OPTIMIZED=0
-                for iface in rndis0 usb0; do
-                    if ip link show ${'$'}iface 2>/dev/null | grep -q 'UP'; then
-                        ip link set dev ${'$'}iface txqueuelen 10000 2>/dev/null || true
-                        iptables -w 2 -I FORWARD 1 -i ${'$'}iface -j ACCEPT 2>/dev/null || true
-                        iptables -w 2 -I FORWARD 1 -o ${'$'}iface -j ACCEPT 2>/dev/null || true
-                        iptables -w 2 -t mangle -D FORWARD -i ${'$'}iface -j CLASSIFY --set-class 0:1 2>/dev/null || true
-                        iptables -w 2 -t mangle -I FORWARD 1 -i ${'$'}iface -j CLASSIFY --set-class 0:1 2>/dev/null || true
-                        iptables -w 2 -t mangle -D FORWARD -o ${'$'}iface -j CLASSIFY --set-class 0:1 2>/dev/null || true
-                        iptables -w 2 -t mangle -I FORWARD 1 -o ${'$'}iface -j CLASSIFY --set-class 0:1 2>/dev/null || true
-                        iptables -w 2 -t mangle -D FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true
-                        iptables -w 2 -t mangle -I FORWARD 1 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true
-                        iptables -w 2 -t nat -I POSTROUTING 1 -o rmnet0 -j MASQUERADE 2>/dev/null || true
-                        iptables -w 2 -t nat -I POSTROUTING 1 -o v4-rmnet0 -j MASQUERADE 2>/dev/null || true
-                        echo 1 > /proc/sys/net/ipv4/ip_forward 2>/dev/null || true
-                        for q in /sys/class/net/${'$'}iface/queues/rx-*; do
-                            [ -d "${'$'}q" ] && echo ff > "${'$'}q/rps_cpus" 2>/dev/null
-                        done
-                        echo "✓ High-Speed USB tether optimization active on ${'$'}iface; interface MTU left to Android."
-                        OPTIMIZED=1
-                        break
-                    fi
-                done
-                if [ "${'$'}OPTIMIZED" = "0" ]; then
-                    echo "✓ USB Tethering function set to RNDIS. If PC does not connect automatically, open Android Tethering Settings."
-                fi
-            """.trimIndent()
-            RootShell.run(script).stdout
-        } else {
-            val script = """
-                svc usb setFunctions mtp 2>/dev/null || setprop sys.usb.config mtp,adb 2>/dev/null
-                echo "USB Tethering disabled. Reverted USB mode to MTP Charging/Storage."
-            """.trimIndent()
-            RootShell.run(script).stdout
-        }
-    }
+    suspend fun setUsbTethering(enable: Boolean): String = UsbTetherManager.setUsbTetheringKeepProtocol(enable)
 
     suspend fun optimizeUsbTethering(): String = withContext(Dispatchers.IO) {
         val script = """

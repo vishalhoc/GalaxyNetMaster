@@ -1627,25 +1627,51 @@ fi
 
 (
     acc_ticks=0
+    maint_ticks=0
+    is_screen_on() {
+        for bl in /sys/class/leds/lcd-backlight/brightness /sys/class/backlight/*/brightness; do
+            if [ -r "$bl" ]; then
+                bv=$(cat "$bl" 2>/dev/null | tr -dc '0-9')
+                [ -n "$bv" ] && [ "$bv" -gt 0 ] && return 0 || return 1
+            fi
+        done
+        return 0
+    }
     while true; do
-        sleep 3
+        if is_screen_on; then
+            sleep 8
+        else
+            sleep 20
+        fi
+        PREF_PROTO=$(cat "$ETH_STATE/usb_preferred_protocol" 2>/dev/null | tr -d ' \r\n')
+        if [ -z "$PREF_PROTO" ]; then
+            if [ "$(cat "$ETH_STATE/usb_mbim_mode" 2>/dev/null)" = "1" ]; then PREF_PROTO="MBIM"
+            elif [ "$(cat "$ETH_STATE/usb_ncm_mode" 2>/dev/null)" = "1" ]; then PREF_PROTO="NCM"
+            else PREF_PROTO="RNDIS"; fi
+        fi
         BRIDGE_CTL="$MODDIR/system/bin/gnm_bridge_ctl.sh"
-        if [ -x "$BRIDGE_CTL" ]; then
+        if [ -x "$BRIDGE_CTL" ] && [ -f "$ETH_STATE/bridge_enabled" ]; then
             sh "$BRIDGE_CTL" reconcile >> "$LOG" 2>&1
         fi
         MBIM_CTL="$MODDIR/system/bin/gnm_usb_mbim_ctl.sh"
-        if [ -x "$MBIM_CTL" ] && [ "$(cat "$ETH_STATE/usb_mbim_mode" 2>/dev/null)" = "1" ]; then
+        if [ -x "$MBIM_CTL" ] && [ "$PREF_PROTO" = "MBIM" ]; then
             sh "$MBIM_CTL" reconcile >> "$LOG" 2>&1
         fi
         NCM_CTL="$MODDIR/system/bin/gnm_usb_ncm_ctl.sh"
-        if [ -x "$NCM_CTL" ] && [ "$(cat "$ETH_STATE/usb_ncm_mode" 2>/dev/null)" = "1" ]; then
+        if [ -x "$NCM_CTL" ] && [ "$PREF_PROTO" = "NCM" ]; then
             sh "$NCM_CTL" reconcile >> "$LOG" 2>&1
         fi
-        [ -e /data/local/tmp/galaxy_net_master_usb_boot_media.state ] || [ "$(cat "$ETH_STATE/usb_ncm_mode" 2>/dev/null)" = "1" ] || [ "$(cat "$ETH_STATE/usb_mbim_mode" 2>/dev/null)" = "1" ] || fix_usbeth
-        [ -e /data/local/tmp/galaxy_net_master_usb_boot_media.state ] || [ "$(cat "$ETH_STATE/usb_ncm_mode" 2>/dev/null)" = "1" ] || [ "$(cat "$ETH_STATE/usb_mbim_mode" 2>/dev/null)" = "1" ] || setup_eth0_tether
-        apply_saved_network_overrides
-reconcile_cdrx_keepawake
-        setup_adb_network
+        if [ ! -e /data/local/tmp/galaxy_net_master_usb_boot_media.state ] && [ "$PREF_PROTO" = "RNDIS" ]; then
+            fix_usbeth
+            setup_eth0_tether
+        fi
+        maint_ticks=$((maint_ticks + 1))
+        if [ "$maint_ticks" -ge 5 ]; then
+            apply_saved_network_overrides
+            reconcile_cdrx_keepawake
+            setup_adb_network
+            maint_ticks=0
+        fi
         acc_ticks=$((acc_ticks + 1))
         if [ "$acc_ticks" -ge 10 ]; then
             reconcile_multi_device_aqm
@@ -1676,22 +1702,29 @@ auto_usb_tether_boot() {
         return 0
     fi
 
-    if [ "$(cat "$ETH_STATE/usb_mbim_mode" 2>/dev/null)" = "1" ]; then
+    PREF_PROTO=$(cat "$ETH_STATE/usb_preferred_protocol" 2>/dev/null | tr -d ' \r\n')
+    if [ -z "$PREF_PROTO" ]; then
+        if [ "$(cat "$ETH_STATE/usb_mbim_mode" 2>/dev/null)" = "1" ]; then PREF_PROTO="MBIM"
+        elif [ "$(cat "$ETH_STATE/usb_ncm_mode" 2>/dev/null)" = "1" ]; then PREF_PROTO="NCM"
+        else PREF_PROTO="RNDIS"; fi
+    fi
+
+    if [ "$PREF_PROTO" = "MBIM" ]; then
         MBIM_CTL="$MODDIR/system/bin/gnm_usb_mbim_ctl.sh"
         if [ -x "$MBIM_CTL" ]; then
             sleep 5
-            echo "Auto-USB-tether: starting USB CDC-MBIM+ADB mode" >> "$LOG"
-            sh "$MBIM_CTL" enable >> "$LOG" 2>&1 || true
+            echo "Auto-USB-tether: starting sticky USB CDC-MBIM+ADB mode" >> "$LOG"
+            sh "$MBIM_CTL" enable 1 >> "$LOG" 2>&1 || true
             return 0
         fi
     fi
 
-    if [ "$(cat "$ETH_STATE/usb_ncm_mode" 2>/dev/null)" = "1" ]; then
+    if [ "$PREF_PROTO" = "NCM" ]; then
         NCM_CTL="$MODDIR/system/bin/gnm_usb_ncm_ctl.sh"
         if [ -x "$NCM_CTL" ]; then
             sleep 5
-            echo "Auto-USB-tether: starting USB CDC-NCM+ADB mode" >> "$LOG"
-            sh "$NCM_CTL" enable >> "$LOG" 2>&1 || true
+            echo "Auto-USB-tether: starting sticky USB CDC-NCM+ADB mode" >> "$LOG"
+            sh "$NCM_CTL" enable 1 >> "$LOG" 2>&1 || true
             return 0
         fi
     fi

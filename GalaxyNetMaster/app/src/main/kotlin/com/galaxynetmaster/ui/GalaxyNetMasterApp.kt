@@ -93,7 +93,7 @@ fun GalaxyNetMasterApp(onBackgroundMonitorToggle: (Boolean) -> Unit) {
     LifecycleAwareEffect(Unit) {
         while (true) {
             isServiceActive = MasterForegroundService.isMonitorEnabled(context)
-            delay(2000)
+            delay(5000)
         }
     }
 

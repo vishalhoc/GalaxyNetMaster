@@ -44,7 +44,7 @@ fun KernelMasterScreen() {
 
     LifecycleAwareEffect(Unit) {
         while (true) {
-            delay(4000)
+            delay(8000)
             status = KernelMasterManager.getStatus()
         }
     }

@@ -17,18 +17,37 @@ class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val action = intent.action ?: return
         if (action == UsbTetherManager.USB_STATE_ACTION) {
-            if (!intent.getBooleanExtra("connected", false) || !intent.getBooleanExtra("configured", false)) return
+            val connected = intent.getBooleanExtra("connected", false)
+            val configured = intent.getBooleanExtra("configured", false)
+            if (!connected || !configured) return
+            val rndisActive = intent.getBooleanExtra("rndis", false)
+            val mediaActive = intent.getBooleanExtra("mtp", false) || intent.getBooleanExtra("ptp", false)
+            val nowMs = System.currentTimeMillis()
+            if (nowMs - lastUsbDispatchMs < 2500L) return
+            lastUsbDispatchMs = nowMs
             val pendingResult = goAsync()
             CoroutineScope(Dispatchers.IO).launch {
                 try {
-                    if (UsbTetherManager.isAutoStartEnabled(context)) {
-                        val result = UsbTetherManager.startNativeTetheringAfterBoot()
-                        Log.i(TAG, "USB connection auto-tether result: $result")
-                    } else {
-                        Log.i(TAG, "USB connection detected; auto USB tethering is disabled")
+                    val pref = UsbTetherManager.getPreferredProtocol()
+                    when {
+                        // User switched Media/MTP -> USB Tethering (Android enabled RNDIS):
+                        // ALWAYS honor sticky MBIM/NCM protocol even if auto_usb_tether is off!
+                        rndisActive && (pref == "MBIM" || pref == "NCM") -> {
+                            Log.i(TAG, "USB_STATE rndis=true -> redirecting to sticky $pref")
+                            val result = UsbTetherManager.setUsbProtocol(pref)
+                            Log.i(TAG, "Sticky redirect result: $result")
+                        }
+                        // User intentionally chose MTP/PTP media mode: leave it alone!
+                        mediaActive && !rndisActive -> {
+                            Log.i(TAG, "USB_STATE media mode active; preserving user choice")
+                        }
+                        UsbTetherManager.isAutoStartEnabled(context) -> {
+                            val result = UsbTetherManager.startNativeTetheringAfterBoot()
+                            Log.i(TAG, "USB connection auto-tether ($pref) result: $result")
+                        }
                     }
                 } catch (error: Exception) {
-                    Log.e(TAG, "USB connection auto-tether failed", error)
+                    Log.e(TAG, "USB connection sticky-tether failed", error)
                 } finally {
                     pendingResult.finish()
                 }
@@ -123,5 +142,7 @@ class BootReceiver : BroadcastReceiver() {
 
     private companion object {
         const val TAG = "GalaxyNetMasterBoot"
+        @Volatile
+        var lastUsbDispatchMs = 0L
     }
 }

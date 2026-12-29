@@ -6,10 +6,19 @@ import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicBoolean
 
 data class UsbNcmStatus(
+    val preferredProtocol: String = "RNDIS",
     val mode: String = "RNDIS",
     val f1: String = "",
     val f2: String = "",
     val ncmCompiled: Boolean = false,
+    val ncmAdvSupported: Boolean = false,
+    val ncmAggUs: Int = 2000,
+    val ncmMaxNtbSize: Int = 61440,
+    val ncmQdisc: String = "fq_codel",
+    val ncmTxNtbs: Long = 0,
+    val ncmTxDgrams: Long = 0,
+    val ncmRxNtbs: Long = 0,
+    val ncmRxDgrams: Long = 0,
     val iface: String = "",
     val ipAddr: String = "",
     val operState: String = "down",
@@ -21,19 +30,54 @@ data class UsbNcmStatus(
     val persistEnabled: Boolean = false,
     val mbimCompiled: Boolean = false,
     val mbimPersistEnabled: Boolean = false,
-    val qmult: Int = 4,
+    val mbimExtVersion: String = "0x0400",
+    val mbimAggUs: Int = 2000,
+    val mbimMaxNtbSize: Int = 61440,
+    val mbimNtbInSize: Int = 61440,
+    val mbimMaxDgrams: Int = 48,
+    val mbimIsNtb32: Boolean = false,
+    val mbimMtu: Int = 1500,
+    val mbimApn: String = "",
+    val mbimSimSlot: Int = 0,
+    val mbimSmsLastId: Int = 0,
+    val mbimTxNtbs: Long = 0,
+    val mbimTxDgrams: Long = 0,
+    val mbimRxNtbs: Long = 0,
+    val mbimRxDgrams: Long = 0,
+    val rndisDlPkt: Int = 36,
+    val rndisUlPkt: Int = 28,
+    val rndisGso: Boolean = true,
+    val rndisQmult: Int = 8,
+    val qmult: Int = 8,
     val vidPid: String = ""
 )
 
 object UsbTetherManager {
     private const val PREFS_NAME = "galaxy_suite_prefs"
     private const val PREF_AUTO_USB_TETHER = "pref_auto_usb_tether"
-    private const val AUTO_TETHER_FLAG = "/data/adb/galaxy_suite_companion/auto_usb_tether"
+    private const val STATE_DIR = "/data/adb/galaxy_suite_companion"
+    private const val PREF_PROTO_FILE = "$STATE_DIR/usb_preferred_protocol"
+    private const val AUTO_TETHER_FLAG = "$STATE_DIR/auto_usb_tether"
+    private const val RNDIS_CONF = "$STATE_DIR/rndis_tuning"
     private const val HELPER_SOURCE = "/data/adb/modules/galaxy_suite_companion/system/bin/tethering_iface_ctl.jar"
     private const val NCM_CTL = "/data/adb/modules/galaxy_suite_companion/system/bin/gnm_usb_ncm_ctl.sh"
     private const val MBIM_CTL = "/data/adb/modules/galaxy_suite_companion/system/bin/gnm_usb_mbim_ctl.sh"
     const val USB_STATE_ACTION = "android.hardware.usb.action.USB_STATE"
     private val startInProgress = AtomicBoolean(false)
+
+    suspend fun getPreferredProtocol(): String = withContext(Dispatchers.IO) {
+        val raw = RootShell.run(
+            "p=\$(cat '$PREF_PROTO_FILE' 2>/dev/null | tr -d ' \\r\\n'); " +
+                "if [ -n \"\$p\" ]; then echo \"\$p\"; " +
+                "elif [ \"\$(cat '$STATE_DIR/usb_mbim_mode' 2>/dev/null)\" = '1' ]; then echo MBIM; " +
+                "elif [ \"\$(cat '$STATE_DIR/usb_ncm_mode' 2>/dev/null)\" = '1' ]; then echo NCM; " +
+                "else echo RNDIS; fi"
+        ).stdout.trim().uppercase()
+        when (raw) {
+            "MBIM", "NCM", "RNDIS" -> raw
+            else -> "RNDIS"
+        }
+    }
 
     suspend fun getNcmStatus(): UsbNcmStatus = withContext(Dispatchers.IO) {
         val raw = RootShell.run("[ -x '$NCM_CTL' ] && sh '$NCM_CTL' status || echo 'mode=RNDIS'").stdout
@@ -42,10 +86,25 @@ object UsbTetherManager {
             if (i <= 0) null else line.substring(0, i).trim() to line.substring(i + 1).trim()
         }.toMap()
         UsbNcmStatus(
+            preferredProtocol = m["preferred_protocol"].orEmpty().ifBlank {
+                when {
+                    m["mbim_persist"] == "1" -> "MBIM"
+                    m["persist"] == "1" -> "NCM"
+                    else -> "RNDIS"
+                }
+            },
             mode = m["mode"].orEmpty().ifBlank { "RNDIS" },
             f1 = m["f1"].orEmpty(),
             f2 = m["f2"].orEmpty(),
             ncmCompiled = m["ncm_compiled"] == "1",
+            ncmAdvSupported = m["ncm_adv_supported"] == "1",
+            ncmAggUs = m["ncm_agg_us"]?.toIntOrNull() ?: 2000,
+            ncmMaxNtbSize = m["ncm_max_ntb_size"]?.toIntOrNull() ?: 61440,
+            ncmQdisc = m["ncm_qdisc"].orEmpty().ifBlank { "fq_codel" },
+            ncmTxNtbs = m["ncm_tx_ntbs"]?.toLongOrNull() ?: 0L,
+            ncmTxDgrams = m["ncm_tx_dgrams"]?.toLongOrNull() ?: 0L,
+            ncmRxNtbs = m["ncm_rx_ntbs"]?.toLongOrNull() ?: 0L,
+            ncmRxDgrams = m["ncm_rx_dgrams"]?.toLongOrNull() ?: 0L,
             iface = m["iface"].orEmpty(),
             ipAddr = m["ip_addr"].orEmpty(),
             operState = m["oper"].orEmpty().ifBlank { "down" },
@@ -57,9 +116,36 @@ object UsbTetherManager {
             persistEnabled = m["persist"] == "1",
             mbimCompiled = m["mbim_compiled"] == "1",
             mbimPersistEnabled = m["mbim_persist"] == "1",
-            qmult = m["qmult"]?.toIntOrNull() ?: 4,
+            mbimExtVersion = m["mbim_ext_version"].orEmpty().ifBlank { "0x0400" },
+            mbimAggUs = m["mbim_agg_us"]?.toIntOrNull() ?: 2000,
+            mbimMaxNtbSize = m["mbim_max_ntb_size"]?.toIntOrNull() ?: 61440,
+            mbimNtbInSize = m["mbim_ntb_in_size"]?.toIntOrNull() ?: 61440,
+            mbimMaxDgrams = m["mbim_max_dgrams"]?.toIntOrNull() ?: 48,
+            mbimIsNtb32 = m["mbim_is_ntb32"] == "1",
+            mbimMtu = m["mbim_mtu"]?.toIntOrNull() ?: 1500,
+            mbimApn = m["mbim_apn"].orEmpty(),
+            mbimSimSlot = m["mbim_sim_slot"]?.toIntOrNull() ?: 0,
+            mbimSmsLastId = m["mbim_sms_last_id"]?.toIntOrNull() ?: 0,
+            mbimTxNtbs = m["mbim_tx_ntbs"]?.toLongOrNull() ?: 0L,
+            mbimTxDgrams = m["mbim_tx_dgrams"]?.toLongOrNull() ?: 0L,
+            mbimRxNtbs = m["mbim_rx_ntbs"]?.toLongOrNull() ?: 0L,
+            mbimRxDgrams = m["mbim_rx_dgrams"]?.toLongOrNull() ?: 0L,
+            rndisDlPkt = m["rndis_dl_pkt"]?.toIntOrNull() ?: 36,
+            rndisUlPkt = m["rndis_ul_pkt"]?.toIntOrNull() ?: 28,
+            rndisGso = m["rndis_gso"] != "0",
+            rndisQmult = m["rndis_qmult"]?.toIntOrNull() ?: 8,
+            qmult = m["qmult"]?.toIntOrNull() ?: 8,
             vidPid = m["vid_pid"].orEmpty()
         )
+    }
+
+    private fun parseCtlMsg(res: RootShell.Result, fallback: String): String {
+        val out = res.output.ifBlank { res.stderr }
+        return when {
+            out.contains("OK|") -> out.substringAfter("OK|").substringBefore('\n').trim()
+            out.contains("ERROR|") -> out.substringAfter("ERROR|").substringBefore('\n').trim()
+            else -> out.ifBlank { fallback }
+        }
     }
 
     suspend fun setUsbProtocol(protocol: String): String = withContext(Dispatchers.IO) {
@@ -69,29 +155,111 @@ object UsbTetherManager {
             else -> "[ -x '$NCM_CTL' ] || { echo 'ERROR|gnm_usb_ncm_ctl.sh missing.'; exit 2; }; sh '$NCM_CTL' disable"
         }
         val res = RootShell.run(cmd, timeoutSecs = 35)
-        val out = res.output.ifBlank { res.stderr }
-        when {
-            out.contains("OK|") -> out.substringAfter("OK|").substringBefore('\n').trim()
-            out.contains("ERROR|") -> out.substringAfter("ERROR|").substringBefore('\n').trim()
-            else -> out.ifBlank { "USB protocol switch ($protocol) returned exit ${res.exitCode}." }
+        parseCtlMsg(res, "USB protocol switch ($protocol) returned exit ${res.exitCode}.")
+    }
+
+    suspend fun setUsbTetheringKeepProtocol(enable: Boolean): String = withContext(Dispatchers.IO) {
+        val pref = getPreferredProtocol()
+        if (enable) {
+            setUsbProtocol(pref)
+        } else {
+            val cmd = when (pref) {
+                "MBIM" -> "[ -x '$MBIM_CTL' ] && sh '$MBIM_CTL' stop || svc usb setFunctions mtp 2>/dev/null"
+                "NCM" -> "[ -x '$NCM_CTL' ] && sh '$NCM_CTL' stop || svc usb setFunctions mtp 2>/dev/null"
+                else -> "svc usb setFunctions mtp 2>/dev/null || setprop sys.usb.config mtp,adb 2>/dev/null; echo 'OK|USB Tethering off (MTP active). Next toggle will use RNDIS.'"
+            }
+            val res = RootShell.run(cmd, timeoutSecs = 20)
+            parseCtlMsg(res, "USB Tethering disabled (kept preferred protocol $pref).")
         }
     }
 
     suspend fun setNcmMode(enable: Boolean): String = setUsbProtocol(if (enable) "NCM" else "RNDIS")
 
     suspend fun setNcmQmult(qmult: Int, reapply: Boolean = true): String = withContext(Dispatchers.IO) {
-        val safe = qmult.coerceIn(1, 32)
+        val safe = qmult.coerceIn(1, 16)
         val re = if (reapply) "1" else "0"
         val res = RootShell.run(
             "[ -x '$NCM_CTL' ] || { echo 'ERROR|gnm_usb_ncm_ctl.sh missing.'; exit 2; }; sh '$NCM_CTL' set-qmult $safe $re",
             timeoutSecs = 25
         )
-        val out = res.output.ifBlank { res.stderr }
-        when {
-            out.contains("OK|") -> out.substringAfter("OK|").substringBefore('\n').trim()
-            out.contains("ERROR|") -> out.substringAfter("ERROR|").substringBefore('\n').trim()
-            else -> out.ifBlank { "NCM qmult update returned exit ${res.exitCode}." }
-        }
+        parseCtlMsg(res, "NCM qmult update returned exit ${res.exitCode}.")
+    }
+
+    suspend fun setNcmAggUs(aggUs: Int): String = withContext(Dispatchers.IO) {
+        val safe = aggUs.coerceIn(0, 10000)
+        val res = RootShell.run(
+            "[ -x '$NCM_CTL' ] || { echo 'ERROR|gnm_usb_ncm_ctl.sh missing.'; exit 2; }; sh '$NCM_CTL' set-agg-us $safe"
+        )
+        parseCtlMsg(res, "NCM agg_us update returned exit ${res.exitCode}.")
+    }
+
+    suspend fun setNcmMaxNtb(bytes: Int): String = withContext(Dispatchers.IO) {
+        val safe = bytes.coerceIn(2048, 61440)
+        val res = RootShell.run(
+            "[ -x '$NCM_CTL' ] || { echo 'ERROR|gnm_usb_ncm_ctl.sh missing.'; exit 2; }; sh '$NCM_CTL' set-max-ntb $safe"
+        )
+        parseCtlMsg(res, "NCM max_ntb_size update returned exit ${res.exitCode}.")
+    }
+
+    suspend fun setNcmQdisc(qdisc: String): String = withContext(Dispatchers.IO) {
+        val allowed = setOf("fq_codel", "fq_pie", "cake", "pfifo_fast")
+        val safe = if (qdisc in allowed) qdisc else "fq_codel"
+        val res = RootShell.run(
+            "[ -x '$NCM_CTL' ] || { echo 'ERROR|gnm_usb_ncm_ctl.sh missing.'; exit 2; }; sh '$NCM_CTL' set-qdisc $safe"
+        )
+        parseCtlMsg(res, "NCM qdisc update returned exit ${res.exitCode}.")
+    }
+
+    suspend fun setMbimExtVersion(ver: String, reapply: Boolean = true): String = withContext(Dispatchers.IO) {
+        val allowed = setOf("0x0100", "0x0200", "0x0300", "0x0400")
+        val safe = if (ver in allowed) ver else "0x0400"
+        val re = if (reapply) "1" else "0"
+        val res = RootShell.run(
+            "[ -x '$MBIM_CTL' ] || { echo 'ERROR|gnm_usb_mbim_ctl.sh missing.'; exit 2; }; sh '$MBIM_CTL' set-ext-ver $safe $re",
+            timeoutSecs = 35
+        )
+        parseCtlMsg(res, "MBIMEx version update returned exit ${res.exitCode}.")
+    }
+
+    suspend fun setMbimAggUs(aggUs: Int): String = withContext(Dispatchers.IO) {
+        val safe = aggUs.coerceIn(0, 10000)
+        val res = RootShell.run(
+            "[ -x '$MBIM_CTL' ] || { echo 'ERROR|gnm_usb_mbim_ctl.sh missing.'; exit 2; }; sh '$MBIM_CTL' set-agg-us $safe"
+        )
+        parseCtlMsg(res, "MBIM agg_us update returned exit ${res.exitCode}.")
+    }
+
+    suspend fun setMbimMaxNtb(bytes: Int): String = withContext(Dispatchers.IO) {
+        val safe = bytes.coerceIn(2048, 61440)
+        val res = RootShell.run(
+            "[ -x '$MBIM_CTL' ] || { echo 'ERROR|gnm_usb_mbim_ctl.sh missing.'; exit 2; }; sh '$MBIM_CTL' set-max-ntb $safe"
+        )
+        parseCtlMsg(res, "MBIM max_ntb_size update returned exit ${res.exitCode}.")
+    }
+
+    suspend fun resetMbimSmsSync(): String = withContext(Dispatchers.IO) {
+        val res = RootShell.run(
+            "[ -x '$MBIM_CTL' ] || { echo 'ERROR|gnm_usb_mbim_ctl.sh missing.'; exit 2; }; sh '$MBIM_CTL' reset-sms-sync"
+        )
+        parseCtlMsg(res, "MBIM SMS reset returned exit ${res.exitCode}.")
+    }
+
+    suspend fun setRndisTuning(dlPkt: Int, ulPkt: Int, gso: Boolean, qmult: Int): String = withContext(Dispatchers.IO) {
+        val safeDl = dlPkt.coerceIn(1, 36)
+        val safeUl = ulPkt.coerceIn(1, 28) // 28*2048=57344B < MTK mtu3 GPD_BUF_SIZE=65532B
+        val safeGso = if (gso) 1 else 0
+        val safeQ = qmult.coerceIn(1, 16)
+        val cmd = """
+            mkdir -p '$STATE_DIR'
+            printf 'dl_max_pkt=$safeDl\nul_max_pkt=$safeUl\nrndis_gso=$safeGso\ntx_wakeup_threshold=32\nqmult=$safeQ\n' > '$RNDIS_CONF'
+            [ -w /sys/module/usb_f_rndis/parameters/rndis_dl_max_pkt_per_xfer ] && echo $safeDl > /sys/module/usb_f_rndis/parameters/rndis_dl_max_pkt_per_xfer 2>/dev/null || true
+            [ -w /sys/module/usb_f_rndis/parameters/rndis_ul_max_pkt_per_xfer ] && echo $safeUl > /sys/module/usb_f_rndis/parameters/rndis_ul_max_pkt_per_xfer 2>/dev/null || true
+            [ -w /sys/module/u_ether/parameters/rndis_gso ] && echo $safeGso > /sys/module/u_ether/parameters/rndis_gso 2>/dev/null || true
+            [ -w /config/usb_gadget/g1/functions/rndis.gs4/qmult ] && echo $safeQ > /config/usb_gadget/g1/functions/rndis.gs4/qmult 2>/dev/null || true
+            echo "OK|Saved RNDIS tuning: DL=$safeDl UL=$safeUl GSO=$safeGso qmult=$safeQ (applies fully on next RNDIS bind)."
+        """.trimIndent()
+        val res = RootShell.run(cmd)
+        parseCtlMsg(res, "RNDIS tuning saved.")
     }
 
     fun isAutoStartEnabled(context: Context): Boolean =
@@ -115,6 +283,11 @@ object UsbTetherManager {
         }
         return try {
             withContext(Dispatchers.IO) {
+        // Respect sticky preferred protocol (MBIM / NCM) before falling back to RNDIS!
+        val pref = getPreferredProtocol()
+        if (pref == "MBIM" || pref == "NCM") {
+            return@withContext setUsbProtocol(pref)
+        }
         val script = """
             LOG_FILE=/data/local/tmp/galaxy_suite_usb_tether_boot.log
             log_usb() { printf '[%s] %s\n' "${'$'}(date '+%F %T' 2>/dev/null)" "${'$'}*" >> "${'$'}LOG_FILE"; }

@@ -115,7 +115,7 @@ fun WiredTetherScreen() {
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        if (turboStatus.isUsbTetherActive) "USB Tether Online (rndis0 / eth0)" else "USB Tether Standby",
+                        if (turboStatus.isUsbTetherActive) "USB Tether Online (${ncmStatus.iface.ifBlank { "rndis0" }} · ${ncmStatus.mode})" else "USB Tether Standby (Sticky: ${ncmStatus.preferredProtocol})",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold,
                         color = if (turboStatus.isUsbTetherActive) Success else TextPrimary
@@ -168,7 +168,7 @@ fun WiredTetherScreen() {
                         color = TextSecondary
                     )
                     Text(
-                        "After boot and when USB becomes configured, requests RNDIS + ADB and Android's native Tethering service. This can replace MTP; DAC and boot-media sessions are preserved.",
+                        "After boot, replug, or Media → Tethering toggle, automatically activates your sticky protocol (${ncmStatus.preferredProtocol}) with ADB. MTP/DAC/boot-media modes are respected.",
                         style = MaterialTheme.typography.labelSmall,
                         color = TextSecondary
                     )
@@ -301,12 +301,8 @@ fun WiredTetherScreen() {
                 InfoRow("DNS", ncmStatus.dns)
             }
             InfoRow(
-                "Default on Boot",
-                when {
-                    ncmStatus.mbimPersistEnabled -> "CDC-MBIM (auto-restored with fq_codel 3ms/30ms)"
-                    ncmStatus.persistEnabled -> "CDC-NCM (auto-restored & retried on boot)"
-                    else -> "RNDIS (stock)"
-                }
+                "Sticky Protocol",
+                "${ncmStatus.preferredProtocol} (persists across reboot, replug & Media → Tethering)"
             )
             Spacer(Modifier.height(8.dp))
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -394,7 +390,7 @@ fun WiredTetherScreen() {
             }
             Spacer(Modifier.height(6.dp))
             Text(
-                "CDC-NCM: Windows 11 UsbNcm.sys Ethernet (1.0 ms flat, 0.0 ms jitter). CDC-MBIM: Windows 11 native Cellular (raw IP, no DHCP, tuned fq_codel 3ms/30ms ecn + RPS=0 + TCPMSS). RNDIS: stock legacy fallback. All 3 persist across reboots and keep ADB.",
+                "CDC-MBIM: Windows 11 native 5G Cellular (raw IP, SMS bridge, 60 KB NTB, fq_codel 5ms/50ms/2048 ecn, RPS=0, ~355 Mbps). CDC-NCM: Windows 11 UsbNcm.sys Ethernet (60 KB NTB, 1 ms flat, ~348 Mbps). RNDIS: legacy fallback (~311 Mbps). All 3 stay sticky across reboot & Media → Tethering.",
                 style = MaterialTheme.typography.labelSmall,
                 color = TextSecondary
             )
@@ -404,6 +400,232 @@ fun WiredTetherScreen() {
                     CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp, color = AccentCyan)
                     Text("Switching USB protocol… ADB briefly re-enumerates.", style = MaterialTheme.typography.labelSmall, color = AccentCyan)
                 }
+            }
+        }
+
+        // 1c. CDC-MBIM Advanced Controls & Live Kernel Stats
+        if (ncmStatus.mbimCompiled) {
+            SectionCard(
+                title = "CDC-MBIM Advanced & Live Telemetry",
+                icon = Icons.Filled.CellTower,
+                subtitle = "MBIMEx version, NTB aggregation window, max NTB size, SMS sync & kernel counters",
+                badge = {
+                    StatusPill(
+                        label = "EXT ${ncmStatus.mbimExtVersion}",
+                        active = ncmStatus.mode == "MBIM",
+                        activeColor = Success
+                    )
+                }
+            ) {
+                val txPack = if (ncmStatus.mbimTxNtbs > 0) String.format("%.1f", ncmStatus.mbimTxDgrams.toDouble() / ncmStatus.mbimTxNtbs) else "0.0"
+                InfoRow("MBIM Link", "SIM ${ncmStatus.mbimSimSlot} · APN ${ncmStatus.mbimApn.ifBlank { "auto" }} · MTU ${ncmStatus.mbimMtu} · ${if (ncmStatus.mbimIsNtb32) "NTB32" else "NTB16"}")
+                InfoRow("Negotiated NTB", "in=${ncmStatus.mbimNtbInSize / 1024} KB · max=${ncmStatus.mbimMaxNtbSize / 1024} KB · dgrams=${ncmStatus.mbimMaxDgrams} · agg=${ncmStatus.mbimAggUs} µs")
+                InfoRow("Kernel TX / RX", "TX ${ncmStatus.mbimTxDgrams} pkts / ${ncmStatus.mbimTxNtbs} NTBs ($txPack/NTB) · RX ${ncmStatus.mbimRxDgrams}/${ncmStatus.mbimRxNtbs}")
+                InfoRow("SMS High-Water", "Last pushed inbox ID: ${if (ncmStatus.mbimSmsLastId > 0) ncmStatus.mbimSmsLastId else "init pending"}")
+                Spacer(Modifier.height(6.dp))
+                Text("MBIMEx Version:", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+                Spacer(Modifier.height(4.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf("0x0100" to "1.0", "0x0200" to "2.0", "0x0300" to "3.0", "0x0400" to "4.0").forEach { (ver, lbl) ->
+                        val isSel = ncmStatus.mbimExtVersion.equals(ver, ignoreCase = true)
+                        FilterChip(
+                            selected = isSel,
+                            enabled = !ncmSwitching,
+                            onClick = {
+                                coroutineScope.launch {
+                                    ncmSwitching = true
+                                    actionMsg = UsbTetherManager.setMbimExtVersion(ver, reapply = ncmStatus.mode == "MBIM")
+                                    refresh()
+                                    ncmSwitching = false
+                                }
+                            },
+                            modifier = Modifier.weight(1f),
+                            label = { Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) { Text(lbl, style = MaterialTheme.typography.labelSmall, maxLines = 1) } },
+                            shape = RoundedCornerShape(16.dp),
+                            colors = FilterChipDefaults.filterChipColors(selectedContainerColor = Success.copy(alpha = 0.22f), selectedLabelColor = Success, containerColor = DarkPanel, labelColor = TextSecondary)
+                        )
+                    }
+                }
+                Spacer(Modifier.height(6.dp))
+                Text("TX Aggregation Window (0 µs = gaming, 2000 µs = 355 Mbps):", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+                Spacer(Modifier.height(4.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf(0 to "0 µs", 500 to "500 µs", 1000 to "1 ms", 2000 to "2 ms").forEach { (us, lbl) ->
+                        val isSel = ncmStatus.mbimAggUs == us
+                        FilterChip(
+                            selected = isSel,
+                            enabled = !ncmSwitching,
+                            onClick = {
+                                coroutineScope.launch {
+                                    actionMsg = UsbTetherManager.setMbimAggUs(us)
+                                    refresh()
+                                }
+                            },
+                            modifier = Modifier.weight(1f),
+                            label = { Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) { Text(lbl, style = MaterialTheme.typography.labelSmall, maxLines = 1) } },
+                            shape = RoundedCornerShape(16.dp),
+                            colors = FilterChipDefaults.filterChipColors(selectedContainerColor = AccentCyan.copy(alpha = 0.22f), selectedLabelColor = AccentCyan, containerColor = DarkPanel, labelColor = TextSecondary)
+                        )
+                    }
+                }
+                Spacer(Modifier.height(6.dp))
+                Text("Max NTB Size (60 KB = max USB 2.0 bulk):", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+                Spacer(Modifier.height(4.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf(16384 to "16 KB", 32768 to "32 KB", 49152 to "48 KB", 61440 to "60 KB").forEach { (sz, lbl) ->
+                        val isSel = ncmStatus.mbimMaxNtbSize == sz
+                        FilterChip(
+                            selected = isSel,
+                            enabled = !ncmSwitching,
+                            onClick = {
+                                coroutineScope.launch {
+                                    actionMsg = UsbTetherManager.setMbimMaxNtb(sz)
+                                    refresh()
+                                }
+                            },
+                            modifier = Modifier.weight(1f),
+                            label = { Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) { Text(lbl, style = MaterialTheme.typography.labelSmall, maxLines = 1) } },
+                            shape = RoundedCornerShape(16.dp),
+                            colors = FilterChipDefaults.filterChipColors(selectedContainerColor = AccentBlue.copy(alpha = 0.22f), selectedLabelColor = AccentBlue, containerColor = DarkPanel, labelColor = TextSecondary)
+                        )
+                    }
+                }
+                Spacer(Modifier.height(6.dp))
+                OutlinedButton(
+                    onClick = {
+                        coroutineScope.launch {
+                            actionMsg = UsbTetherManager.resetMbimSmsSync()
+                            refresh()
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, DarkCardBorder)
+                ) {
+                    Icon(Icons.Filled.Sms, contentDescription = null, modifier = Modifier.size(16.dp), tint = AccentCyan)
+                    Spacer(Modifier.width(6.dp))
+                    Text("Reset MBIM SMS High-Water Mark", style = MaterialTheme.typography.labelSmall, color = TextPrimary)
+                }
+            }
+        }
+
+        // 1d. CDC-NCM Advanced Controls & Live Kernel Stats
+        if (ncmStatus.ncmCompiled) {
+            SectionCard(
+                title = "CDC-NCM Advanced & Live Telemetry",
+                icon = Icons.Filled.SettingsEthernet,
+                subtitle = "NCM qmult, agg_us, max_ntb_size, qdisc & live NTB packing stats",
+                badge = {
+                    StatusPill(
+                        label = "${ncmStatus.ncmMaxNtbSize / 1024} KB",
+                        active = ncmStatus.mode == "NCM",
+                        activeColor = AccentCyan
+                    )
+                }
+            ) {
+                val ncmPack = if (ncmStatus.ncmTxNtbs > 0) String.format("%.1f", ncmStatus.ncmTxDgrams.toDouble() / ncmStatus.ncmTxNtbs) else "0.0"
+                InfoRow("NCM Kernel", "agg=${ncmStatus.ncmAggUs} µs · max=${ncmStatus.ncmMaxNtbSize / 1024} KB · qdisc=${ncmStatus.ncmQdisc} · qmult=${ncmStatus.qmult}")
+                if (ncmStatus.ncmAdvSupported) {
+                    InfoRow("Kernel TX / RX", "TX ${ncmStatus.ncmTxDgrams} pkts / ${ncmStatus.ncmTxNtbs} NTBs ($ncmPack/NTB) · RX ${ncmStatus.ncmRxDgrams}/${ncmStatus.ncmRxNtbs}")
+                }
+                Spacer(Modifier.height(6.dp))
+                Text("TX Aggregation Window:", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+                Spacer(Modifier.height(4.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf(0 to "0 µs", 500 to "500 µs", 1000 to "1 ms", 2000 to "2 ms").forEach { (us, lbl) ->
+                        val isSel = ncmStatus.ncmAggUs == us
+                        FilterChip(
+                            selected = isSel,
+                            enabled = !ncmSwitching,
+                            onClick = { coroutineScope.launch { actionMsg = UsbTetherManager.setNcmAggUs(us); refresh() } },
+                            modifier = Modifier.weight(1f),
+                            label = { Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) { Text(lbl, style = MaterialTheme.typography.labelSmall, maxLines = 1) } },
+                            shape = RoundedCornerShape(16.dp),
+                            colors = FilterChipDefaults.filterChipColors(selectedContainerColor = AccentCyan.copy(alpha = 0.22f), selectedLabelColor = AccentCyan, containerColor = DarkPanel, labelColor = TextSecondary)
+                        )
+                    }
+                }
+                Spacer(Modifier.height(6.dp))
+                Text("Max NTB Size:", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+                Spacer(Modifier.height(4.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf(16384 to "16 KB", 32768 to "32 KB", 49152 to "48 KB", 61440 to "60 KB").forEach { (sz, lbl) ->
+                        val isSel = ncmStatus.ncmMaxNtbSize == sz
+                        FilterChip(
+                            selected = isSel,
+                            enabled = !ncmSwitching,
+                            onClick = { coroutineScope.launch { actionMsg = UsbTetherManager.setNcmMaxNtb(sz); refresh() } },
+                            modifier = Modifier.weight(1f),
+                            label = { Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) { Text(lbl, style = MaterialTheme.typography.labelSmall, maxLines = 1) } },
+                            shape = RoundedCornerShape(16.dp),
+                            colors = FilterChipDefaults.filterChipColors(selectedContainerColor = AccentBlue.copy(alpha = 0.22f), selectedLabelColor = AccentBlue, containerColor = DarkPanel, labelColor = TextSecondary)
+                        )
+                    }
+                }
+                Spacer(Modifier.height(6.dp))
+                Text("NCM Queue Discipline (Qdisc):", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+                Spacer(Modifier.height(4.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf("fq_codel", "fq_pie", "cake", "pfifo_fast").forEach { qd ->
+                        val isSel = ncmStatus.ncmQdisc == qd
+                        FilterChip(
+                            selected = isSel,
+                            enabled = !ncmSwitching,
+                            onClick = { coroutineScope.launch { actionMsg = UsbTetherManager.setNcmQdisc(qd); refresh() } },
+                            modifier = Modifier.weight(1f),
+                            label = { Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) { Text(qd, style = MaterialTheme.typography.labelSmall, maxLines = 1, fontSize = 9.sp) } },
+                            shape = RoundedCornerShape(16.dp),
+                            colors = FilterChipDefaults.filterChipColors(selectedContainerColor = Success.copy(alpha = 0.22f), selectedLabelColor = Success, containerColor = DarkPanel, labelColor = TextSecondary)
+                        )
+                    }
+                }
+            }
+        }
+
+        // 1e. RNDIS DMA-Safe Batching Controls
+        SectionCard(
+            title = "RNDIS Advanced Batching",
+            icon = Icons.Filled.Tune,
+            subtitle = "Safe DMA bounds (DL ≤ 36 / UL ≤ 28 < 65,532 B MTK mtu3 GPD limit)"
+        ) {
+            InfoRow("RNDIS Live", "DL=${ncmStatus.rndisDlPkt} pkts · UL=${ncmStatus.rndisUlPkt} pkts · GSO=${if (ncmStatus.rndisGso) "ON" else "OFF"} · qmult=${ncmStatus.rndisQmult}")
+            Spacer(Modifier.height(6.dp))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                listOf(
+                    Triple(8, 4, "Gaming"),
+                    Triple(16, 16, "Balanced"),
+                    Triple(28, 24, "Fast"),
+                    Triple(36, 28, "Max 311+")
+                ).forEach { (dl, ul, lbl) ->
+                    val isSel = ncmStatus.rndisDlPkt == dl && ncmStatus.rndisUlPkt == ul
+                    FilterChip(
+                        selected = isSel,
+                        enabled = !ncmSwitching,
+                        onClick = {
+                            coroutineScope.launch {
+                                actionMsg = UsbTetherManager.setRndisTuning(dl, ul, ncmStatus.rndisGso, ncmStatus.rndisQmult)
+                                refresh()
+                            }
+                        },
+                        modifier = Modifier.weight(1f),
+                        label = { Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) { Text(lbl, style = MaterialTheme.typography.labelSmall, maxLines = 1, fontSize = 9.sp) } },
+                        shape = RoundedCornerShape(16.dp),
+                        colors = FilterChipDefaults.filterChipColors(selectedContainerColor = AccentCyan.copy(alpha = 0.22f), selectedLabelColor = AccentCyan, containerColor = DarkPanel, labelColor = TextSecondary)
+                    )
+                }
+            }
+            Spacer(Modifier.height(4.dp))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Text("RNDIS GSO Offload", style = MaterialTheme.typography.bodySmall, color = TextPrimary)
+                Switch(
+                    checked = ncmStatus.rndisGso,
+                    onCheckedChange = { g ->
+                        coroutineScope.launch {
+                            actionMsg = UsbTetherManager.setRndisTuning(ncmStatus.rndisDlPkt, ncmStatus.rndisUlPkt, g, ncmStatus.rndisQmult)
+                            refresh()
+                        }
+                    }
+                )
             }
         }
 

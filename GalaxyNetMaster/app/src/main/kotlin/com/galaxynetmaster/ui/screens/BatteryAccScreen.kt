@@ -69,7 +69,7 @@ fun BatteryAccScreen() {
 
     LifecycleAwareEffect(Unit) {
         while (true) {
-            delay(3000)
+            delay(6000)
             if (!limitsApplying) {
                 val updated = BatteryAccManager.getBatteryInfo()
                 info = updated

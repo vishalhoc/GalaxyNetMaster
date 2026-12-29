@@ -86,7 +86,7 @@ fun WakeSleepScreen() {
 
     LifecycleAwareEffect(Unit) {
         while (true) {
-            delay(3000)
+            delay(6000)
             cfg = WakeManager.getConfig()
         }
     }

@@ -6,8 +6,13 @@
 # plus low-jitter fq_codel + RPS=0 + txqueuelen=2000 tuning and automatic rollback to RNDIS.
 
 STATE_DIR="/data/adb/galaxy_suite_companion"
+PREF_PROTO_FILE="$STATE_DIR/usb_preferred_protocol"
 FLAG_FILE="$STATE_DIR/usb_ncm_mode"
 QMULT_FILE="$STATE_DIR/ncm_qmult"
+NCM_AGG_FILE="$STATE_DIR/ncm_agg_us"
+NCM_MAX_NTB_FILE="$STATE_DIR/ncm_max_ntb_size"
+NCM_QDISC_FILE="$STATE_DIR/ncm_qdisc"
+NCM_RECON_TS_FILE="$STATE_DIR/ncm_recon_ts"
 OLD_PID_FILE="$STATE_DIR/ncm_dhcp.pid"
 OLD_UDHCPD_CONF="$STATE_DIR/ncm_udhcpd.conf"
 OLD_LEASE_FILE="$STATE_DIR/ncm_dhcp.leases"
@@ -51,28 +56,93 @@ log_ncm() {
 get_ncm_qmult() {
     v=$(cat "$QMULT_FILE" 2>/dev/null | tr -dc '0-9')
     case "$v" in
-        1|2|4|8|16|32) echo "$v" ;;
-        *) echo "4" ;;
+        1|2|4|8|16) echo "$v" ;;
+        32) echo "16" ;;
+        *) echo "8" ;;
     esac
+}
+
+get_ncm_agg_us() {
+    v=$(cat "$NCM_AGG_FILE" 2>/dev/null | tr -dc '0-9')
+    case "$v" in
+        '' ) echo "2000" ;;
+        * ) [ "$v" -le 10000 ] && echo "$v" || echo "2000" ;;
+    esac
+}
+
+get_ncm_max_ntb() {
+    v=$(cat "$NCM_MAX_NTB_FILE" 2>/dev/null | tr -dc '0-9')
+    case "$v" in
+        '' ) echo "61440" ;;
+        * ) [ "$v" -ge 2048 ] && [ "$v" -le 61440 ] && echo "$v" || echo "61440" ;;
+    esac
+}
+
+get_ncm_qdisc() {
+    v=$(cat "$NCM_QDISC_FILE" 2>/dev/null | tr -d ' \r\n')
+    case "$v" in
+        fq_codel|fq_pie|cake|pfifo_fast) echo "$v" ;;
+        *) echo "fq_codel" ;;
+    esac
+}
+
+cmd_set_agg_us() {
+    val=$(printf '%s' "$1" | tr -dc '0-9')
+    case "$val" in '' ) echo "ERROR|Invalid agg_us ($1)."; exit 1 ;; esac
+    [ "$val" -gt 10000 ] && val=10000
+    printf '%s\n' "$val" > "$NCM_AGG_FILE"
+    [ -w "$NCM_FUNC/agg_us" ] && echo "$val" > "$NCM_FUNC/agg_us" 2>/dev/null || true
+    log_ncm "Saved ncm_agg_us=$val"
+    echo "OK|NCM aggregation window set to ${val} µs."
+}
+
+cmd_set_max_ntb() {
+    val=$(printf '%s' "$1" | tr -dc '0-9')
+    case "$val" in '' ) echo "ERROR|Invalid max_ntb_size ($1)."; exit 1 ;; esac
+    [ "$val" -lt 2048 ] && val=2048
+    [ "$val" -gt 61440 ] && val=61440
+    printf '%s\n' "$val" > "$NCM_MAX_NTB_FILE"
+    [ -w "$NCM_FUNC/max_ntb_size" ] && echo "$val" > "$NCM_FUNC/max_ntb_size" 2>/dev/null || true
+    log_ncm "Saved ncm_max_ntb_size=$val"
+    echo "OK|NCM max NTB size set to ${val} bytes."
+}
+
+cmd_set_qdisc() {
+    val=$(printf '%s' "$1" | tr -d ' \r\n')
+    case "$val" in
+        fq_codel|fq_pie|cake|pfifo_fast) ;;
+        *) echo "ERROR|Invalid qdisc ($1). Choose fq_codel, fq_pie, cake, or pfifo_fast."; exit 1 ;;
+    esac
+    printf '%s\n' "$val" > "$NCM_QDISC_FILE"
+    ncm_if=$(get_ncm_iface || true)
+    [ -n "$ncm_if" ] && tune_ncm_link "$ncm_if"
+    echo "OK|NCM qdisc set to $val."
 }
 
 cmd_set_qmult() {
     val=$(printf '%s' "$1" | tr -dc '0-9')
     case "$val" in
-        1|2|4|8|16|32) ;;
-        *) echo "ERROR|Invalid qmult ($1). Choose 1, 2, 4, 8, 16, or 32."; exit 1 ;;
+        1|2|4|8|16) ;;
+        *) echo "ERROR|Invalid qmult ($1). Choose 1, 2, 4, 8, or 16."; exit 1 ;;
     esac
     reapply="${2:-0}"
     printf '%s\n' "$val" > "$QMULT_FILE"
     [ -w "$NCM_FUNC/qmult" ] && echo "$val" > "$NCM_FUNC/qmult" 2>/dev/null || true
     log_ncm "Saved ncm.gs0/qmult=$val (reapply=$reapply)"
     if [ "$reapply" = "1" ] && [ "$(get_active_f1)" = "ncm.gs0" ]; then
-        # Force gadget rebind so u_ether reallocates BOTH RX (UL) & TX (DL) request rings!
-        unbind_note=$(echo "none" > "$GADGET/UDC" 2>&1 || true)
-        sleep 0.3
+        setprop sys.usb.config gnm_ncm 2>/dev/null || true
+        echo "none" > "$GADGET/UDC" 2>/dev/null || true
+        uw=0
+        while [ "$uw" -lt 8 ]; do
+            [ -z "$(cat "$GADGET/UDC" 2>/dev/null | tr -d '\r\n ')" ] && break
+            sleep 0.2
+            uw=$((uw + 1))
+        done
         [ -w "$NCM_FUNC/qmult" ] && echo "$val" > "$NCM_FUNC/qmult" 2>/dev/null || true
+        [ -w "$NCM_FUNC/agg_us" ] && echo "$(get_ncm_agg_us)" > "$NCM_FUNC/agg_us" 2>/dev/null || true
+        [ -w "$NCM_FUNC/max_ntb_size" ] && echo "$(get_ncm_max_ntb)" > "$NCM_FUNC/max_ntb_size" 2>/dev/null || true
         echo "$UDC_NAME" > "$GADGET/UDC" 2>/dev/null || true
-        sleep 1
+        sleep 1.2
         ncm_if=$(get_ncm_iface || true)
         [ -n "$ncm_if" ] && ncm_if=$(ensure_eth0_name "$ncm_if")
         [ -n "$ncm_if" ] && ensure_native_tether "$ncm_if" >/dev/null 2>&1 || true
@@ -215,11 +285,27 @@ tune_ncm_link() {
     for q in /sys/class/net/"$ncm_if"/queues/rx-*/rps_cpus; do
         [ -w "$q" ] && echo 0 > "$q" 2>/dev/null || true
     done
+    [ -w "$NCM_FUNC/agg_us" ] && echo "$(get_ncm_agg_us)" > "$NCM_FUNC/agg_us" 2>/dev/null || true
+    [ -w "$NCM_FUNC/max_ntb_size" ] && echo "$(get_ncm_max_ntb)" > "$NCM_FUNC/max_ntb_size" 2>/dev/null || true
     if [ -x "$TC_BIN" ]; then
+        want_q=$(get_ncm_qdisc)
         cur_q=$("$TC_BIN" qdisc show dev "$ncm_if" 2>/dev/null)
-        case "$cur_q" in
-            *"qdisc fq_codel "*"limit 2048p"*"target 5ms"*) ;;
-            *) "$TC_BIN" qdisc replace dev "$ncm_if" root fq_codel limit 2048 target 5ms interval 50ms quantum 1514 ecn 2>/dev/null || true ;;
+        case "$want_q" in
+            fq_pie)
+                printf '%s\n' "$cur_q" | grep -q 'qdisc fq_pie ' || "$TC_BIN" qdisc replace dev "$ncm_if" root fq_pie limit 1024 target 5ms 2>/dev/null || true
+                ;;
+            cake)
+                printf '%s\n' "$cur_q" | grep -q 'qdisc cake ' || "$TC_BIN" qdisc replace dev "$ncm_if" root cake besteffort nat rtt 20ms 2>/dev/null || true
+                ;;
+            pfifo_fast)
+                printf '%s\n' "$cur_q" | grep -q 'qdisc pfifo_fast ' || "$TC_BIN" qdisc replace dev "$ncm_if" root pfifo_fast 2>/dev/null || true
+                ;;
+            *)
+                case "$cur_q" in
+                    *"qdisc fq_codel "*"limit 2048p"*"target 5ms"*) ;;
+                    *) "$TC_BIN" qdisc replace dev "$ncm_if" root fq_codel limit 2048 target 5ms interval 50ms quantum 1514 ecn 2>/dev/null || true ;;
+                esac
+                ;;
         esac
     fi
 }
@@ -232,25 +318,38 @@ ensure_native_tether() {
     # Always ensure IPv4 forwarding is enabled
     sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true
 
+    # Bring interface UP BEFORE calling Android TetheringService (prevents ServiceSpecificException: Network is down / code 100 / lastError=6!)
+    "$IP_BIN" link set dev "$ncm_if" up 2>/dev/null || true
+    sleep 0.2
+
     # Ask Android's native Tethering service to own the interface.
     # If Android reports TetheredState yet the interface lost its IPv4, cycle untether -> tether cleanly.
     cur_ip=$("$IP_BIN" -4 addr show dev "$ncm_if" 2>/dev/null | awk '/inet /{print $2}' | head -n 1)
     if is_android_tethered "$ncm_if" && [ -z "$cur_ip" ]; then
         tether_ctl untether "$ncm_if" >/dev/null 2>&1 || true
         sleep 1
+        "$IP_BIN" link set dev "$ncm_if" up 2>/dev/null || true
     fi
     if ! is_android_tethered "$ncm_if"; then
         out=$(tether_ctl tether "$ncm_if" || true)
         log_ncm "Requested native Android tether on $ncm_if: $(printf '%s' "$out" | tr '\n' ' ')"
     fi
 
-    # Wait up to 8s for TetheredState + IPv4 address
+    # Wait up to 8s for TetheredState + IPv4 address (retry once if interface was briefly down)
     w=0
+    retried_up=0
     ip_addr=""
     while [ "$w" -lt 16 ]; do
         ip_addr=$("$IP_BIN" -4 addr show dev "$ncm_if" 2>/dev/null | awk '/inet /{print $2}' | head -n 1)
         if is_android_tethered "$ncm_if" && [ -n "$ip_addr" ]; then
             break
+        fi
+        if [ "$w" -eq 5 ] && [ "$retried_up" -eq 0 ] && [ -z "$ip_addr" ]; then
+            retried_up=1
+            "$IP_BIN" link set dev "$ncm_if" up 2>/dev/null || true
+            tether_ctl untether "$ncm_if" >/dev/null 2>&1 || true
+            sleep 0.4
+            tether_ctl tether "$ncm_if" >/dev/null 2>&1 || true
         fi
         sleep 0.5
         w=$((w + 1))
@@ -382,7 +481,8 @@ cmd_enable() {
     # Move sys.usb.config off rndis,adb BEFORE touching UDC/f1 so init (PID 549) never races!
     setprop sys.usb.config gnm_ncm 2>/dev/null || true
     sleep 0.2
-    # Set NCM flag BEFORE binding UDC so service.sh never races with us
+    # Persist canonical sticky protocol + legacy flag BEFORE binding UDC so service.sh never races with us
+    printf 'NCM\n' > "$PREF_PROTO_FILE"
     printf '1\n' > "$FLAG_FILE"
 
     # If already on ncm.gs0 and interface exists, ensure eth0 name + native Android tether + tuning
@@ -407,7 +507,11 @@ cmd_enable() {
         exit 4
     }
     ncm_qmult=$(get_ncm_qmult)
+    ncm_agg=$(get_ncm_agg_us)
+    ncm_max_ntb=$(get_ncm_max_ntb)
     [ -w "$NCM_FUNC/qmult" ] && echo "$ncm_qmult" > "$NCM_FUNC/qmult" 2>/dev/null || true
+    [ -w "$NCM_FUNC/agg_us" ] && echo "$ncm_agg" > "$NCM_FUNC/agg_us" 2>/dev/null || true
+    [ -w "$NCM_FUNC/max_ntb_size" ] && echo "$ncm_max_ntb" > "$NCM_FUNC/max_ntb_size" 2>/dev/null || true
     [ -w "$NCM_FUNC/dev_addr" ] && echo "$NCM_DEV_MAC" > "$NCM_FUNC/dev_addr" 2>/dev/null || true
     [ -w "$NCM_FUNC/host_addr" ] && echo "$NCM_HOST_MAC" > "$NCM_FUNC/host_addr" 2>/dev/null || true
 
@@ -420,10 +524,11 @@ cmd_enable() {
         sleep 0.2
         w=$((w + 1))
     done
+    # Remove ALL f[0-9]* links so configfs insertion order is ALWAYS deterministic:
+    # f1 -> ncm.gs0 (MI_00/MI_01), f2 -> ffs.adb (MI_02). Keeping an old f2 puts
+    # ffs.adb ahead of ncm.gs0 in cfg->func_list and swaps Windows MI_00/MI_02!
     for f in "$CFG"/f[0-9]*; do
         [ -L "$f" ] || [ -e "$f" ] || continue
-        tgt=$(readlink "$f" 2>/dev/null | sed 's|.*/||')
-        [ "$tgt" = "ffs.adb" ] && continue
         rm "$f" 2>/dev/null || log_ncm "WARN: rm $f failed"
     done
 
@@ -500,6 +605,7 @@ cmd_enable() {
             echo "ERROR|Transient boot failure on $ncm_if — keeping NCM default flag for retry."
             exit 8
         fi
+        printf 'RNDIS\n' > "$PREF_PROTO_FILE"
         restore_rndis_gadget 0
         echo "ERROR|Native Android tethering failed on $ncm_if — rolled back to RNDIS+ADB."
         exit 8
@@ -515,7 +621,10 @@ cmd_enable() {
 }
 
 cmd_reconcile() {
-    [ "$(cat "$FLAG_FILE" 2>/dev/null)" = "1" ] || return 0
+    pref=$(cat "$PREF_PROTO_FILE" 2>/dev/null | tr -d ' \r\n')
+    [ "$pref" = "NCM" ] || [ "$(cat "$FLAG_FILE" 2>/dev/null)" = "1" ] || return 0
+    [ "$pref" = "MBIM" ] && return 0
+    [ "$pref" = "RNDIS" ] && return 0
     [ "$(getprop sys.boot_completed 2>/dev/null)" = "1" ] || return 0
     # Never hijack USB while CD-ROM / USB boot-media, USB DAC, or CDC-MBIM owns the gadget!
     if [ -e /data/local/tmp/galaxy_net_master_usb_boot_media.state ] || [ -e /data/adb/galaxy_net_master_usb_dac.state ] || [ "$(cat "$STATE_DIR/usb_mbim_mode" 2>/dev/null)" = "1" ]; then
@@ -526,14 +635,37 @@ cmd_reconcile() {
         [ -n "$lpid" ] && kill -0 "$lpid" 2>/dev/null && return 0
     fi
     f1=$(get_active_f1)
-    if [ "$f1" != "ncm.gs0" ]; then
-        # Pass keep_on_fail=1 so a transient boot race retries cleanly instead of wiping usb_ncm_mode!
-        cmd_enable 1 >/dev/null 2>&1 || true
+    cur_udc=$(cat "$GADGET/UDC" 2>/dev/null | tr -d '\r\n ')
+    if [ "$f1" != "ncm.gs0" ] || [ -z "$cur_udc" ]; then
+        # Sticky redirect when Media->Tethering triggers RNDIS (or empty/unbound UDC with auto_usb_tether=1);
+        # never yank user out of intentional MTP/PTP/charging media mode!
+        case "$f1" in
+            rndis*)
+                log_ncm "Redirecting Android RNDIS ($f1) -> sticky CDC-NCM"
+                cmd_enable 1 >/dev/null 2>&1 || true
+                ;;
+            ncm.gs0|""|"none")
+                if [ "$(cat "$STATE_DIR/auto_usb_tether" 2>/dev/null)" = "1" ] || [ "$f1" = "ncm.gs0" ]; then
+                    log_ncm "Re-binding NCM (f1=$f1 udc='$cur_udc')"
+                    cmd_enable 1 >/dev/null 2>&1 || true
+                fi
+                ;;
+        esac
         return 0
     fi
     ncm_if=$(get_ncm_iface || true)
     [ -n "$ncm_if" ] || return 0
     ncm_if=$(ensure_eth0_name "$ncm_if")
+    # Fast path (zero dumpsys forks!) when IP is assigned & checked within 30s
+    cur_ip=$("$IP_BIN" -4 addr show dev "$ncm_if" 2>/dev/null | awk '/inet /{print $2}' | head -n 1)
+    now_s=$(date +%s 2>/dev/null || echo 0)
+    last_s=$(cat "$NCM_RECON_TS_FILE" 2>/dev/null | tr -dc '0-9')
+    [ -z "$last_s" ] && last_s=0
+    if [ -n "$cur_ip" ] && [ $((now_s - last_s)) -lt 30 ]; then
+        return 0
+    fi
+    printf '%s\n' "$now_s" > "$NCM_RECON_TS_FILE" 2>/dev/null || true
+
     # Remove legacy custom udhcpd / GNM_NCM rules if an older version left them behind
     if [ -f "$OLD_PID_FILE" ] || "$IPT_BIN" -w 2 -t nat -S POSTROUTING 2>/dev/null | grep -q "$TAG"; then
         log_ncm "Migrating $ncm_if off legacy udhcpd/GNM_NCM to native Android Tethering"
@@ -543,13 +675,21 @@ cmd_reconcile() {
         ensure_native_tether "$ncm_if" >/dev/null 2>&1 || true
         return 0
     fi
-    cur_ip=$("$IP_BIN" -4 addr show dev "$ncm_if" 2>/dev/null | awk '/inet /{print $2}' | head -n 1)
     if [ -z "$cur_ip" ] || ! is_android_tethered "$ncm_if"; then
         log_ncm "Reconciling native NCM tether on $ncm_if (ip=$cur_ip)"
         ensure_native_tether "$ncm_if" >/dev/null 2>&1 || true
     else
         tune_ncm_link "$ncm_if"
     fi
+}
+
+cmd_stop_keep_pref() {
+    cur_if=$(get_ncm_iface || true)
+    if [ -n "$cur_if" ] && is_android_tethered "$cur_if"; then
+        tether_ctl untether "$cur_if" >/dev/null 2>&1 || true
+    fi
+    svc usb setFunctions mtp 2>/dev/null || setprop sys.usb.config mtp,adb 2>/dev/null || true
+    echo "OK|NCM stopped (MTP active). Next tether toggle will return to CDC-NCM."
 }
 
 cmd_status() {
@@ -618,10 +758,49 @@ cmd_status() {
     live_qmult=$(cat "$NCM_FUNC/qmult" 2>/dev/null | tr -dc '0-9')
     [ -z "$live_qmult" ] && live_qmult=$(get_ncm_qmult)
 
+    pref_proto=$(cat "$PREF_PROTO_FILE" 2>/dev/null | tr -d ' \r\n')
+    if [ -z "$pref_proto" ]; then
+        if [ "$mbim_persist" = "1" ]; then pref_proto="MBIM"
+        elif [ "$persist" = "1" ]; then pref_proto="NCM"
+        else pref_proto="RNDIS"; fi
+    fi
+    MBIM_FUNC="$GADGET/functions/mbim.gs0"
+    mbim_ext_ver=$(cat "$MBIM_FUNC/ext_version" 2>/dev/null | tr -d ' \r\n')
+    [ -z "$mbim_ext_ver" ] && mbim_ext_ver=$(cat "$STATE_DIR/mbim_ext_version" 2>/dev/null | tr -d ' \r\n')
+    [ -z "$mbim_ext_ver" ] && mbim_ext_ver="0x0400"
+    mbim_agg=$(cat "$MBIM_FUNC/agg_us" 2>/dev/null | tr -dc '0-9')
+    [ -z "$mbim_agg" ] && mbim_agg=$(cat "$STATE_DIR/mbim_agg_us" 2>/dev/null | tr -dc '0-9')
+    [ -z "$mbim_agg" ] && mbim_agg="2000"
+    mbim_max_ntb=$(cat "$MBIM_FUNC/max_ntb_size" 2>/dev/null | tr -dc '0-9')
+    [ -z "$mbim_max_ntb" ] && mbim_max_ntb=$(cat "$STATE_DIR/mbim_max_ntb_size" 2>/dev/null | tr -dc '0-9')
+    [ -z "$mbim_max_ntb" ] && mbim_max_ntb="61440"
+    mbim_stats=""
+    [ -r "$MBIM_FUNC/stats" ] && mbim_stats=$(cat "$MBIM_FUNC/stats" 2>/dev/null)
+    ncm_agg=$(cat "$NCM_FUNC/agg_us" 2>/dev/null | tr -dc '0-9')
+    [ -z "$ncm_agg" ] && ncm_agg=$(get_ncm_agg_us)
+    ncm_max_ntb=$(cat "$NCM_FUNC/max_ntb_size" 2>/dev/null | tr -dc '0-9')
+    [ -z "$ncm_max_ntb" ] && ncm_max_ntb=$(get_ncm_max_ntb)
+    ncm_has_adv=0; [ -w "$NCM_FUNC/agg_us" ] && ncm_has_adv=1
+    ncm_stats=""
+    [ -r "$NCM_FUNC/stats" ] && ncm_stats=$(cat "$NCM_FUNC/stats" 2>/dev/null)
+    rndis_dl=$(cat /sys/module/usb_f_rndis/parameters/rndis_dl_max_pkt_per_xfer 2>/dev/null | tr -dc '0-9')
+    rndis_ul=$(cat /sys/module/usb_f_rndis/parameters/rndis_ul_max_pkt_per_xfer 2>/dev/null | tr -dc '0-9')
+    rndis_gso=$(cat /sys/module/u_ether/parameters/rndis_gso 2>/dev/null | tr -dc '0-9')
+    rndis_qmult=$(cat "$GADGET/functions/rndis.gs4/qmult" 2>/dev/null | tr -dc '0-9')
+    sms_last=$(cat "$STATE_DIR/mbim_last_sms_id" 2>/dev/null | tr -dc '0-9')
+    mbim_apn=$(cat "$STATE_DIR/mbim_net_sig" 2>/dev/null | cut -d'|' -f5)
+    mbim_slot=$(cat "$STATE_DIR/mbim_net_sig" 2>/dev/null | cut -d'|' -f4)
+    mbim_mtu=$(cat /sys/class/net/mbim0/mtu 2>/dev/null | tr -dc '0-9')
+
+    emit preferred_protocol "$pref_proto"
     emit mode "$mode"
     emit f1 "$f1"
     emit f2 "$f2"
     emit ncm_compiled "$ncm_comp"
+    emit ncm_adv_supported "$ncm_has_adv"
+    emit ncm_agg_us "$ncm_agg"
+    emit ncm_max_ntb_size "$ncm_max_ntb"
+    emit ncm_qdisc "$(get_ncm_qdisc)"
     emit iface "$iface"
     emit ip_addr "$ip_addr"
     emit oper "$oper"
@@ -633,23 +812,42 @@ cmd_status() {
     emit persist "$persist"
     emit mbim_compiled "$mbim_comp"
     emit mbim_persist "$mbim_persist"
+    emit mbim_ext_version "$mbim_ext_ver"
+    emit mbim_agg_us "$mbim_agg"
+    emit mbim_max_ntb_size "$mbim_max_ntb"
+    emit mbim_mtu "$mbim_mtu"
+    emit mbim_apn "$mbim_apn"
+    emit mbim_sim_slot "$mbim_slot"
+    emit mbim_sms_last_id "$sms_last"
+    emit rndis_dl_pkt "$rndis_dl"
+    emit rndis_ul_pkt "$rndis_ul"
+    emit rndis_gso "$rndis_gso"
+    emit rndis_qmult "$rndis_qmult"
     emit qmult "$live_qmult"
     emit vid_pid "$(cat "$GADGET/idVendor" 2>/dev/null):$(cat "$GADGET/idProduct" 2>/dev/null)"
     emit config_str "$(cat "$CFG/strings/0x409/configuration" 2>/dev/null)"
+    [ -n "$mbim_stats" ] && printf '%s\n' "$mbim_stats" | grep -vE '^(agg_us|max_ntb_size)=' | sed 's/^/mbim_/'
+    [ -n "$ncm_stats" ] && printf '%s\n' "$ncm_stats" | grep -vE '^(agg_us|max_ntb_size|qmult)=' | sed 's/^/ncm_/'
 }
 
 case "${1:-status}" in
-    enable) cmd_enable ;;
+    enable) shift; cmd_enable "$@" ;;
     disable)
         if [ -x /data/adb/modules/galaxy_suite_companion/system/bin/gnm_usb_mbim_ctl.sh ]; then
             sh /data/adb/modules/galaxy_suite_companion/system/bin/gnm_usb_mbim_ctl.sh cleanup >/dev/null 2>&1 || true
         fi
+        printf 'RNDIS\n' > "$PREF_PROTO_FILE"
+        rm -f "$FLAG_FILE" "$STATE_DIR/usb_mbim_mode"
         restore_rndis_gadget 0
-        echo "OK|Restored stock RNDIS+ADB mode."
+        echo "OK|Restored stock RNDIS+ADB mode (sticky default set to RNDIS)."
         ;;
+    stop) cmd_stop_keep_pref ;;
     cleanup) cmd_cleanup ;;
     reconcile) cmd_reconcile ;;
     set-qmult) shift; cmd_set_qmult "$@" ;;
+    set-agg-us) shift; cmd_set_agg_us "$@" ;;
+    set-max-ntb) shift; cmd_set_max_ntb "$@" ;;
+    set-qdisc) shift; cmd_set_qdisc "$@" ;;
     status) cmd_status ;;
-    *) echo "Usage: $0 {status|enable|disable|cleanup|reconcile|set-qmult <1|2|4|8|16|32> [0|1]}"; exit 1 ;;
+    *) echo "Usage: $0 {status|enable|disable|stop|cleanup|reconcile|set-qmult|set-agg-us|set-max-ntb|set-qdisc}"; exit 1 ;;
 esac

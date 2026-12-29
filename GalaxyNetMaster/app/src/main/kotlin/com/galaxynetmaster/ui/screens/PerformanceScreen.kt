@@ -65,7 +65,7 @@ fun PerformanceScreen() {
     LifecycleAwareEffect(Unit) {
         refresh()
         while (true) {
-            delay(3000)
+            delay(6000)
             if (!actionBusy && !perfApplying && !stockApplying && !unclampApplying && !lock5gApplying) {
                 try { status = PerfManager.getStatus() } catch (_: Exception) {}
             }

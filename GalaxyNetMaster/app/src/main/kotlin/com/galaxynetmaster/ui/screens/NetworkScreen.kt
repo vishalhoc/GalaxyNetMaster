@@ -71,7 +71,7 @@ fun NetworkScreen() {
             interfaces = scan.interfaces
             scanError = scan.error
             loading = false
-            delay(2000)
+            delay(4000)
         }
     }
 

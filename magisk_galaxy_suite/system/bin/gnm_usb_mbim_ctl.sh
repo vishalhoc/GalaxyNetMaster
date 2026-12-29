@@ -5,12 +5,16 @@
 # clean cross-protocol teardown (RNDIS / NCM <-> MBIM), zero duplicate iptables rules.
 
 STATE_DIR="/data/adb/galaxy_suite_companion"
+PREF_PROTO_FILE="$STATE_DIR/usb_preferred_protocol"
 MBIM_FLAG="$STATE_DIR/usb_mbim_mode"
 MBIM_EXT_VER_FILE="$STATE_DIR/mbim_ext_version"
 MBIM_AGG_FILE="$STATE_DIR/mbim_agg_us"
+MBIM_MAX_NTB_FILE="$STATE_DIR/mbim_max_ntb_size"
+MBIM_RECON_TS_FILE="$STATE_DIR/mbim_recon_ts"
 MBIM_PID="$STATE_DIR/gnm_mbimd.pid"
 MBIM_UP_FILE="$STATE_DIR/mbim_upstream"
 MBIM_SIG_FILE="$STATE_DIR/mbim_net_sig"
+MBIM_LAST_SMS_FILE="$STATE_DIR/mbim_last_sms_id"
 NCM_FLAG="$STATE_DIR/usb_ncm_mode"
 NCM_CTL="/data/adb/modules/galaxy_suite_companion/system/bin/gnm_usb_ncm_ctl.sh"
 MBIMD_BIN="/data/adb/modules/galaxy_suite_companion/system/bin/gnm_mbimd"
@@ -90,13 +94,86 @@ get_mbim_agg_us() {
     case "$v" in
         '' ) echo "2000" ;;
         * )
-            if [ "$v" -le 2000 ]; then
+            if [ "$v" -le 10000 ]; then
                 echo "$v"
             else
                 echo "2000"
             fi
             ;;
     esac
+}
+
+get_mbim_max_ntb() {
+    v=$(cat "$MBIM_MAX_NTB_FILE" 2>/dev/null | tr -dc '0-9')
+    case "$v" in
+        '' ) echo "61440" ;;
+        * )
+            if [ "$v" -ge 2048 ] && [ "$v" -le 61440 ]; then
+                echo "$v"
+            else
+                echo "61440"
+            fi
+            ;;
+    esac
+}
+
+is_media_or_non_tether_f1() {
+    case "$1" in
+        mtp*|ptp*|ffs.mtp|audio_source*|midi*|mass_storage*|uvc*|ncm*|mbim*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+cmd_set_ext_ver() {
+    ver=$(printf '%s' "$1" | tr -d ' \r\n')
+    reapply="${2:-1}"
+    case "$ver" in
+        0x0100|0x0200|0x0300|0x0400) ;;
+        1|1.0) ver="0x0100" ;;
+        2|2.0) ver="0x0200" ;;
+        3|3.0) ver="0x0300" ;;
+        4|4.0) ver="0x0400" ;;
+        *) echo "ERROR|Invalid MBIMEx version ($1). Choose 0x0100..0x0400."; exit 1 ;;
+    esac
+    printf '%s\n' "$ver" > "$MBIM_EXT_VER_FILE"
+    [ -w "$MBIM_FUNC/ext_version" ] && echo "$ver" > "$MBIM_FUNC/ext_version" 2>/dev/null || true
+    log_mbim "Saved mbim_ext_version=$ver (reapply=$reapply)"
+    if [ "$reapply" = "1" ] && [ "$(get_active_f1)" = "mbim.gs0" ]; then
+        cmd_enable 1 >/dev/null 2>&1 || true
+        echo "OK|MBIMEx version set to $ver and re-applied."
+        return 0
+    fi
+    echo "OK|Saved MBIMEx version $ver (applies on next MBIM enable)."
+}
+
+cmd_set_agg_us() {
+    val=$(printf '%s' "$1" | tr -dc '0-9')
+    case "$val" in
+        '' ) echo "ERROR|Invalid agg_us ($1)."; exit 1 ;;
+    esac
+    [ "$val" -gt 10000 ] && val=10000
+    printf '%s\n' "$val" > "$MBIM_AGG_FILE"
+    [ -w "$MBIM_FUNC/agg_us" ] && echo "$val" > "$MBIM_FUNC/agg_us" 2>/dev/null || true
+    log_mbim "Saved mbim_agg_us=$val"
+    echo "OK|MBIM aggregation window set to ${val} µs (live)."
+}
+
+cmd_set_max_ntb() {
+    val=$(printf '%s' "$1" | tr -dc '0-9')
+    case "$val" in
+        '' ) echo "ERROR|Invalid max_ntb_size ($1)."; exit 1 ;;
+    esac
+    [ "$val" -lt 2048 ] && val=2048
+    [ "$val" -gt 61440 ] && val=61440
+    printf '%s\n' "$val" > "$MBIM_MAX_NTB_FILE"
+    [ -w "$MBIM_FUNC/max_ntb_size" ] && echo "$val" > "$MBIM_FUNC/max_ntb_size" 2>/dev/null || true
+    log_mbim "Saved mbim_max_ntb_size=$val"
+    echo "OK|MBIM max NTB size set to ${val} bytes (live)."
+}
+
+cmd_reset_sms_sync() {
+    rm -f "$MBIM_LAST_SMS_FILE"
+    echo "OK|MBIM SMS high-water mark cleared; re-initializes on next SMS check."
 }
 
 get_mbim_ext_ver() {
@@ -327,11 +404,13 @@ untether_other_usb() {
 tune_mbim_link() {
     [ -d /sys/class/net/mbim0 ] || return 1
     agg_us=$(get_mbim_agg_us)
+    max_ntb=$(get_mbim_max_ntb)
     "$IP_BIN" link set dev mbim0 txqueuelen 2500 2>/dev/null || true
     for q in /sys/class/net/mbim0/queues/rx-*/rps_cpus /sys/class/net/mbim0/queues/tx-*/xps_cpus; do
         [ -w "$q" ] && echo 0 > "$q" 2>/dev/null || true
     done
     [ -w "$MBIM_FUNC/agg_us" ] && echo "$agg_us" > "$MBIM_FUNC/agg_us" 2>/dev/null || true
+    [ -w "$MBIM_FUNC/max_ntb_size" ] && echo "$max_ntb" > "$MBIM_FUNC/max_ntb_size" 2>/dev/null || true
     if [ -x "$TC_BIN" ]; then
         cur_q=$("$TC_BIN" qdisc show dev mbim0 2>/dev/null)
         case "$cur_q" in
@@ -365,10 +444,8 @@ setup_mbim_net() {
     [ -z "$bb" ] && bb=$(getprop gsm.version.baseband 2>/dev/null | cut -d, -f1 | sed 's/^ *//;s/ *$//')
     [ -z "$bb" ] && bb="GNM-MBIM-4.0"
 
-    "$IP_BIN" addr flush dev mbim0 2>/dev/null || true
-    "$IP_BIN" -6 addr flush dev mbim0 scope global 2>/dev/null || true
-    # Apply fq_codel while mbim0 is DOWN (zero live dev_deactivate/fq_codel_reset race!)
-    "$IP_BIN" link set dev mbim0 down 2>/dev/null || true
+    # Clean old rules/addresses first, then bring mbim0 up ONCE with fq_codel + MTU
+    cleanup_mbim_net
     "$IP_BIN" link set dev mbim0 mtu "$up_mtu" txqueuelen 2500 2>/dev/null || true
     tune_mbim_link
     "$IP_BIN" link set dev mbim0 up 2>/dev/null || return 1
@@ -380,15 +457,6 @@ setup_mbim_net() {
     sysctl -w net.ipv6.conf.all.forwarding=1 >/dev/null 2>&1 || true
     echo 0 > /proc/sys/net/ipv4/conf/mbim0/rp_filter 2>/dev/null || true
     echo 64 > /proc/sys/net/ipv6/conf/mbim0/hop_limit 2>/dev/null || true
-
-    cleanup_mbim_net
-    # Restore addresses after cleanup_mbim_net flushed them
-    "$IP_BIN" link set dev mbim0 mtu "$up_mtu" txqueuelen 2500 2>/dev/null || true
-    "$IP_BIN" link set dev mbim0 up 2>/dev/null || return 1
-    "$IP_BIN" addr add "$MBIM_GW/24" dev mbim0 2>/dev/null || true
-    if [ "$v4only" != "1" ] && [ -n "$up6" ]; then
-        "$IP_BIN" -6 addr add "$MBIM_GW6/64" dev mbim0 2>/dev/null || true
-    fi
 
     if [ -d /sys/class/net/swlan0 ]; then
         "$IPT_BIN" -w 2 -I FORWARD 1 -i mbim0 -o swlan0 -m comment --comment "$TAG" -j ACCEPT 2>/dev/null || true
@@ -441,8 +509,10 @@ cmd_enable() {
     fi
 
     log_mbim "Enabling USB CDC-MBIM (dual-SIM/dual-stack optimized)"
-    # Claim mode AND move sys.usb.config off rndis,adb BEFORE touching UDC/f1 so init (PID 549) never races!
+    # Claim sticky preferred mode AND move sys.usb.config off rndis,adb BEFORE touching UDC/f1 so init (PID 549) never races!
+    printf 'MBIM\n' > "$PREF_PROTO_FILE"
     printf '1\n' > "$MBIM_FLAG"
+    rm -f "$NCM_FLAG"
     setprop sys.usb.config gnm_mbim 2>/dev/null || true
     sleep 0.2
     untether_other_usb
@@ -458,10 +528,11 @@ cmd_enable() {
         sleep 0.2
         w=$((w + 1))
     done
+    # Remove ALL f[0-9]* links so configfs insertion order is ALWAYS deterministic:
+    # f1 -> mbim.gs0 (MI_00/MI_01), f2 -> ffs.adb (MI_02). Keeping an old f2 puts
+    # ffs.adb ahead of mbim.gs0 in cfg->func_list and swaps Windows MI_00/MI_02!
     for f in "$CFG"/f[0-9]*; do
         [ -L "$f" ] || [ -e "$f" ] || continue
-        tgt=$(readlink "$f" 2>/dev/null | sed 's|.*/||')
-        [ "$tgt" = "ffs.adb" ] && continue
         rm "$f" 2>/dev/null || true
     done
 
@@ -477,8 +548,10 @@ cmd_enable() {
 
     ext_ver=$(get_mbim_ext_ver)
     agg_us=$(get_mbim_agg_us)
+    max_ntb=$(get_mbim_max_ntb)
     [ -w "$MBIM_FUNC/ext_version" ] && echo "$ext_ver" > "$MBIM_FUNC/ext_version" 2>/dev/null || true
     [ -w "$MBIM_FUNC/agg_us" ] && echo "$agg_us" > "$MBIM_FUNC/agg_us" 2>/dev/null || true
+    [ -w "$MBIM_FUNC/max_ntb_size" ] && echo "$max_ntb" > "$MBIM_FUNC/max_ntb_size" 2>/dev/null || true
 
     ln_ok=0
     lw=0
@@ -557,7 +630,10 @@ cmd_enable() {
 }
 
 cmd_reconcile() {
-    [ "$(cat "$MBIM_FLAG" 2>/dev/null)" = "1" ] || return 0
+    pref=$(cat "$PREF_PROTO_FILE" 2>/dev/null | tr -d ' \r\n')
+    [ "$pref" = "MBIM" ] || [ "$(cat "$MBIM_FLAG" 2>/dev/null)" = "1" ] || return 0
+    [ "$pref" = "NCM" ] && return 0
+    [ "$pref" = "RNDIS" ] && return 0
     [ "$(getprop sys.boot_completed 2>/dev/null)" = "1" ] || return 0
     if [ -e /data/local/tmp/galaxy_net_master_usb_boot_media.state ] || [ -e /data/adb/galaxy_net_master_usb_dac.state ]; then
         return 0
@@ -566,10 +642,37 @@ cmd_reconcile() {
         lpid=$(cat "$LOCK_FILE" 2>/dev/null | tr -dc '0-9')
         [ -n "$lpid" ] && kill -0 "$lpid" 2>/dev/null && return 0
     fi
-    if [ "$(get_active_f1)" != "mbim.gs0" ]; then
-        cmd_enable 1 >/dev/null 2>&1 || true
+    f1=$(get_active_f1)
+    cur_udc=$(cat "$GADGET/UDC" 2>/dev/null | tr -d '\r\n ')
+    if [ "$f1" != "mbim.gs0" ] || [ -z "$cur_udc" ] || [ ! -c /dev/mbim_ctrl ]; then
+        # Sticky redirect when Media->Tethering triggers RNDIS (or empty/unbound UDC with auto_usb_tether=1);
+        # never yank user out of intentional MTP/PTP/charging media mode!
+        case "$f1" in
+            rndis*)
+                log_mbim "Redirecting Android RNDIS ($f1) -> sticky CDC-MBIM"
+                cmd_enable 1 >/dev/null 2>&1 || true
+                ;;
+            mbim.gs0|""|"none")
+                if [ "$(cat "$STATE_DIR/auto_usb_tether" 2>/dev/null)" = "1" ] || [ "$f1" = "mbim.gs0" ]; then
+                    log_mbim "Re-binding MBIM (f1=$f1 udc='$cur_udc' ctrl=$([ -c /dev/mbim_ctrl ] && echo 1 || echo 0))"
+                    cmd_enable 1 >/dev/null 2>&1 || true
+                fi
+                ;;
+        esac
         return 0
     fi
+    # Fast path (zero dumpsys forks!) when mbim0 IP + gnm_mbimd are healthy & checked within 30s
+    cur_ip=$("$IP_BIN" -4 addr show dev mbim0 2>/dev/null | awk '/inet /{print $2}' | head -n 1)
+    d_pid=$(cat "$MBIM_PID" 2>/dev/null | tr -dc '0-9')
+    d_alive=0; [ -n "$d_pid" ] && kill -0 "$d_pid" 2>/dev/null && d_alive=1
+    now_s=$(date +%s 2>/dev/null || echo 0)
+    last_s=$(cat "$MBIM_RECON_TS_FILE" 2>/dev/null | tr -dc '0-9')
+    [ -z "$last_s" ] && last_s=0
+    if [ "$cur_ip" = "$MBIM_GW/24" ] && [ "$d_alive" -eq 1 ] && [ $((now_s - last_s)) -lt 30 ]; then
+        return 0
+    fi
+    printf '%s\n' "$now_s" > "$MBIM_RECON_TS_FILE" 2>/dev/null || true
+
     info=$(resolve_active_cellular)
     up4=$(printf '%s' "$info" | cut -d'|' -f1)
     up6=$(printf '%s' "$info" | cut -d'|' -f2)
@@ -583,15 +686,20 @@ cmd_reconcile() {
     [ -z "$plmn" ] && plmn=$(getprop gsm.operator.numeric 2>/dev/null | cut -d, -f1 | tr -dc '0-9')
     new_sig="$up4|$up6|$up_mtu|$slot|$apn|$plmn|$dns1|$dns2"
     old_sig=$(cat "$MBIM_SIG_FILE" 2>/dev/null)
-    cur_ip=$("$IP_BIN" -4 addr show dev mbim0 2>/dev/null | awk '/inet /{print $2}' | head -n 1)
-    d_pid=$(cat "$MBIM_PID" 2>/dev/null | tr -dc '0-9')
-    d_alive=0; [ -n "$d_pid" ] && kill -0 "$d_pid" 2>/dev/null && d_alive=1
     if [ "$cur_ip" != "$MBIM_GW/24" ] || [ "$new_sig" != "$old_sig" ] || [ "$d_alive" -eq 0 ]; then
         log_mbim "Reconciling MBIM (ip=$cur_ip sig='$old_sig'->'$new_sig' daemon=$d_alive)"
         setup_mbim_net >/dev/null 2>&1 || true
     else
         ensure_mbim_rules "$up4" "$up6"
     fi
+}
+
+cmd_stop_keep_pref() {
+    # Toggle tether OFF to MTP while keeping sticky usb_preferred_protocol=MBIM
+    stop_mbimd
+    cleanup_mbim_net
+    svc usb setFunctions mtp 2>/dev/null || setprop sys.usb.config mtp,adb 2>/dev/null || true
+    echo "OK|MBIM stopped (MTP active). Next tether toggle will return to CDC-MBIM."
 }
 
 cmd_cleanup() {
@@ -667,9 +775,14 @@ cmd_status() {
 
 case "${1:-status}" in
     enable) shift; cmd_enable "$@" ;;
-    disable) cmd_disable ;;
+    disable) printf 'RNDIS\n' > "$PREF_PROTO_FILE"; cmd_disable ;;
+    stop) cmd_stop_keep_pref ;;
     cleanup) cmd_cleanup ;;
     reconcile) cmd_reconcile ;;
+    set-ext-ver) shift; cmd_set_ext_ver "$@" ;;
+    set-agg-us) shift; cmd_set_agg_us "$@" ;;
+    set-max-ntb) shift; cmd_set_max_ntb "$@" ;;
+    reset-sms-sync) cmd_reset_sms_sync ;;
     status) cmd_status ;;
-    *) echo "Usage: $0 {status|enable|disable|cleanup|reconcile}"; exit 1 ;;
+    *) echo "Usage: $0 {status|enable|disable|stop|cleanup|reconcile|set-ext-ver|set-agg-us|set-max-ntb|reset-sms-sync}"; exit 1 ;;
 esac

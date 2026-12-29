@@ -2,10 +2,13 @@ package com.galaxynetmaster.service
 
 import android.app.*
 import android.Manifest
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import android.content.pm.PackageManager
 import androidx.core.app.NotificationCompat
 import com.galaxynetmaster.*
@@ -16,13 +19,30 @@ class MasterForegroundService : Service() {
     private val serviceJob = SupervisorJob()
     private val serviceScope = CoroutineScope(Dispatchers.IO + serviceJob)
     private var monitorJob: Job? = null
+    @Volatile
+    private var screenInteractive = true
+    private val screenReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            when (intent.action) {
+                Intent.ACTION_SCREEN_OFF -> {
+                    screenInteractive = false
+                    monitorJob?.cancel()
+                    monitorJob = null
+                }
+                Intent.ACTION_SCREEN_ON -> {
+                    screenInteractive = true
+                    if (isRunning) startPollingLoop()
+                }
+            }
+        }
+    }
 
     companion object {
         const val CHANNEL_ID = "galaxy_suite_monitor_silent_v2"
         const val NOTIFICATION_ID = 1001
         private const val PREFS_NAME = "galaxy_suite_prefs"
         private const val PREF_MONITOR_ENABLED = "autostart_monitor"
-        private const val MONITOR_INTERVAL_MS = 15_000L
+        private const val MONITOR_INTERVAL_MS = 20_000L
 
         const val ACTION_START = "com.galaxynetmaster.action.START_MONITOR"
         const val ACTION_STOP = "com.galaxynetmaster.action.STOP_MONITOR"
@@ -127,15 +147,31 @@ class MasterForegroundService : Service() {
         if (isRunning) return
         isRunning = true
 
-        val initialNotification = buildNotification("Initializing Galaxy Monitor...", "Gathering telemetry...")
+        val pm = getSystemService(PowerManager::class.java)
+        screenInteractive = pm?.isInteractive ?: true
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_SCREEN_ON)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(screenReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            registerReceiver(screenReceiver, filter)
+        }
+
+        val initialNotification = buildNotification("Initializing Galaxy Monitor...", "Paused while screen is off to save battery")
         startForeground(NOTIFICATION_ID, initialNotification)
 
+        if (screenInteractive) startPollingLoop()
+    }
+
+    private fun startPollingLoop() {
         monitorJob?.cancel()
         monitorJob = serviceScope.launch {
-            while (isActive) {
+            while (isActive && screenInteractive) {
                 try {
                     updateNotification()
-                } catch (e: Exception) {
+                } catch (_: Exception) {
                     // Ignore transient root shell timeouts
                 }
                 delay(MONITOR_INTERVAL_MS)
@@ -284,6 +320,7 @@ class MasterForegroundService : Service() {
     override fun onDestroy() {
         isRunning = false
         monitorJob?.cancel()
+        try { unregisterReceiver(screenReceiver) } catch (_: IllegalArgumentException) {}
         stopForeground(STOP_FOREGROUND_REMOVE)
         serviceJob.cancel()
         super.onDestroy()

@@ -82,7 +82,7 @@ fun HotspotScreen() {
         var clientRefreshTicks = 0
         while (true) {
             TrafficStatsManager.updateSpeed()
-            delay(2000)
+            delay(5000)
             clientRefreshTicks += 1
             if (clientRefreshTicks >= 5) {
                 clients = WifiMgr.getHotspotClients()

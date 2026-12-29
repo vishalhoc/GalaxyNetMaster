@@ -57,7 +57,7 @@ fun DashboardScreen(onBackgroundMonitorToggle: (Boolean) -> Unit) {
     LifecycleAwareEffect(Unit) {
         while (true) {
             refreshAll()
-            delay(2000)
+            delay(4000)
         }
     }
 
