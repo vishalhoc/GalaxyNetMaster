@@ -380,11 +380,16 @@ ensure_native_tether() {
     # If Android reports TetheredState yet the interface lost its IPv4, cycle untether -> tether cleanly.
     cur_ip=$("$IP_BIN" -4 addr show dev "$ncm_if" 2>/dev/null | awk '/inet /{print $2}' | head -n 1)
     if is_android_tethered "$ncm_if" && [ -z "$cur_ip" ]; then
-        tether_ctl untether "$ncm_if" >/dev/null 2>&1 || true
-        sleep 1
+        u_out=$(tether_ctl untether "$ncm_if" || true)
+        log_ncm "Cleared stale TetheredState on $ncm_if (no IPv4): $(printf '%s' "$u_out" | tr '\n' ' ')"
+        uw=0
+        while is_android_tethered "$ncm_if" && [ "$uw" -lt 6 ]; do
+            sleep 0.5
+            uw=$((uw + 1))
+        done
         "$IP_BIN" link set dev "$ncm_if" up 2>/dev/null || true
     fi
-    if ! is_android_tethered "$ncm_if"; then
+    if ! is_android_tethered "$ncm_if" || [ -z "$cur_ip" ]; then
         out=$(tether_ctl tether "$ncm_if" || true)
         log_ncm "Requested native Android tether on $ncm_if: $(printf '%s' "$out" | tr '\n' ' ')"
     fi
