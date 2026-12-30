@@ -213,8 +213,8 @@ cmd_set_raw_mode() {
             printf '0\n' > "$RAW_MODE_FILE"
             mbim_agg=$(get_mbim_agg_us)
             ncm_agg=$(cat "$STATE_DIR/ncm_agg_us" 2>/dev/null | tr -dc '0-9')
-            [ -z "$ncm_agg" ] && ncm_agg=500
-            [ "$ncm_agg" -gt 10000 ] && ncm_agg=500
+            [ -z "$ncm_agg" ] && ncm_agg=300
+            [ "$ncm_agg" -gt 10000 ] && ncm_agg=300
             [ -w "$MBIM_FUNC/agg_us" ] && echo "$mbim_agg" > "$MBIM_FUNC/agg_us" 2>/dev/null || true
             [ -w "$GADGET/functions/ncm.gs0/agg_us" ] && echo "$ncm_agg" > "$GADGET/functions/ncm.gs0/agg_us" 2>/dev/null || true
             [ -d /sys/class/net/mbim0 ] && tune_mbim_link >/dev/null 2>&1 || true
@@ -234,12 +234,12 @@ cmd_set_raw_mode() {
 get_mbim_agg_us() {
     v=$(cat "$MBIM_AGG_FILE" 2>/dev/null | tr -dc '0-9')
     case "$v" in
-        '' ) echo "2000" ;;
+        '' ) echo "300" ;;
         * )
             if [ "$v" -le 10000 ]; then
                 echo "$v"
             else
-                echo "2000"
+                echo "300"
             fi
             ;;
     esac

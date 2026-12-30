@@ -223,9 +223,9 @@ done
 # ── 3B. Network backlog, low-latency BBR & anti-bufferbloat tuning ────────────
 echo 4096 > /proc/sys/net/core/somaxconn 2>/dev/null
 if should_apply_profile_group tcp_network; then
-    echo 600 > /proc/sys/net/core/netdev_budget 2>/dev/null
-    echo 4000 > /proc/sys/net/core/netdev_budget_usecs 2>/dev/null
-    echo 4096 > /proc/sys/net/core/netdev_max_backlog 2>/dev/null
+    echo 300 > /proc/sys/net/core/netdev_budget 2>/dev/null
+    echo 2000 > /proc/sys/net/core/netdev_budget_usecs 2>/dev/null
+    echo 8192 > /proc/sys/net/core/netdev_max_backlog 2>/dev/null
     if [ ! -f "$ETH_STATE/tcp_notsent_lowat_override" ] && [ -w /proc/sys/net/ipv4/tcp_notsent_lowat ]; then
         echo 32768 > /proc/sys/net/ipv4/tcp_notsent_lowat 2>/dev/null
     fi
@@ -864,11 +864,11 @@ reconcile_multi_device_aqm() {
         apply_transport_override
     elif [ -f "$ETH_STATE/ultra_stable_profile" ]; then
         [ "$(sysctl -n net.core.rmem_max 2>/dev/null)" = "16777216" ] || sysctl -w net.core.rmem_max=16777216 net.core.wmem_max=16777216 net.core.rmem_default=262144 net.core.wmem_default=262144 >/dev/null 2>&1 || true
-        [ "$(sysctl -n net.core.netdev_budget_usecs 2>/dev/null)" = "4000" ] || sysctl -w net.core.netdev_budget_usecs=4000 >/dev/null 2>&1 || true
-        [ "$(sysctl -n net.core.netdev_budget 2>/dev/null)" = "600" ] || sysctl -w net.core.netdev_budget=600 >/dev/null 2>&1 || true
-        [ "$(sysctl -n net.core.netdev_max_backlog 2>/dev/null)" = "4096" ] || sysctl -w net.core.netdev_max_backlog=4096 >/dev/null 2>&1 || true
+        [ "$(sysctl -n net.core.netdev_budget_usecs 2>/dev/null)" = "2000" ] || sysctl -w net.core.netdev_budget_usecs=2000 >/dev/null 2>&1 || true
+        [ "$(sysctl -n net.core.netdev_budget 2>/dev/null)" = "300" ] || sysctl -w net.core.netdev_budget=300 >/dev/null 2>&1 || true
+        [ "$(sysctl -n net.core.netdev_max_backlog 2>/dev/null)" = "8192" ] || sysctl -w net.core.netdev_max_backlog=8192 >/dev/null 2>&1 || true
         [ "$(sysctl -n net.core.busy_poll 2>/dev/null)" = "0" ] || sysctl -w net.core.busy_poll=0 net.core.busy_read=0 >/dev/null 2>&1 || true
-        [ "$(sysctl -n net.ipv4.tcp_notsent_lowat 2>/dev/null)" = "65536" ] || sysctl -w net.ipv4.tcp_notsent_lowat=65536 >/dev/null 2>&1 || true
+        [ "$(sysctl -n net.ipv4.tcp_notsent_lowat 2>/dev/null)" = "32768" ] || sysctl -w net.ipv4.tcp_notsent_lowat=32768 >/dev/null 2>&1 || true
         [ "$(sysctl -n net.ipv4.tcp_limit_output_bytes 2>/dev/null)" = "131072" ] || sysctl -w net.ipv4.tcp_limit_output_bytes=131072 >/dev/null 2>&1 || true
         [ "$(sysctl -n net.netfilter.nf_conntrack_max 2>/dev/null)" = "262144" ] || sysctl -w net.netfilter.nf_conntrack_max=262144 >/dev/null 2>&1 || true
         pin_net_irqs_big

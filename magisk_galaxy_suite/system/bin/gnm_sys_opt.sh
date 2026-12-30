@@ -13,8 +13,23 @@ for b in sda sdb sdc; do
 done
 # 4. Realtime/music/streaming UDP & netdev buffering (prevents socket/ring drops under bursts)
 sysctl -w net.core.netdev_max_backlog=8192 >/dev/null 2>&1 || true
+sysctl -w net.core.netdev_budget=300 >/dev/null 2>&1 || true
+sysctl -w net.core.netdev_budget_usecs=2000 >/dev/null 2>&1 || true
 sysctl -w net.core.rmem_default=524288 >/dev/null 2>&1 || true
 sysctl -w net.core.wmem_default=524288 >/dev/null 2>&1 || true
 sysctl -w net.ipv4.udp_rmem_min=65536 >/dev/null 2>&1 || true
 sysctl -w net.ipv4.udp_wmem_min=65536 >/dev/null 2>&1 || true
+sysctl -w net.ipv4.tcp_notsent_lowat=32768 >/dev/null 2>&1 || true
+sysctl -w net.ipv4.tcp_autocorking=0 >/dev/null 2>&1 || true
+sysctl -w net.ipv4.tcp_slow_start_after_idle=0 >/dev/null 2>&1 || true
+# 5. Keep WebSockets, persistent TCP APIs, and UDP/QUIC/VoIP streams alive (never killed prematurely)
+sysctl -w net.netfilter.nf_conntrack_tcp_timeout_established=86400 >/dev/null 2>&1 || true
+sysctl -w net.netfilter.nf_conntrack_tcp_be_liberal=1 >/dev/null 2>&1 || true
+sysctl -w net.netfilter.nf_conntrack_udp_timeout=60 >/dev/null 2>&1 || true
+sysctl -w net.netfilter.nf_conntrack_udp_timeout_stream=600 >/dev/null 2>&1 || true
+sysctl -w net.netfilter.nf_conntrack_generic_timeout=600 >/dev/null 2>&1 || true
+sysctl -w net.ipv4.tcp_keepalive_time=45 >/dev/null 2>&1 || true
+sysctl -w net.ipv4.tcp_keepalive_intvl=15 >/dev/null 2>&1 || true
+sysctl -w net.ipv4.tcp_keepalive_probes=6 >/dev/null 2>&1 || true
+sysctl -w net.ipv4.ip_local_port_range="10240 65535" >/dev/null 2>&1 || true
 exit 0
