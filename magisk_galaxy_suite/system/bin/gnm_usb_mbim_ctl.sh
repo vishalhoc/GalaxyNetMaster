@@ -11,6 +11,7 @@ MBIM_FLAG="$STATE_DIR/usb_mbim_mode"
 MBIM_EXT_VER_FILE="$STATE_DIR/mbim_ext_version"
 MBIM_AGG_FILE="$STATE_DIR/mbim_agg_us"
 MBIM_MAX_NTB_FILE="$STATE_DIR/mbim_max_ntb_size"
+MBIM_FASTPATH_FILE="$STATE_DIR/mbim_fastpath"
 MBIM_RECON_TS_FILE="$STATE_DIR/mbim_recon_ts"
 MBIM_PID="$STATE_DIR/gnm_mbimd.pid"
 MBIM_UP_FILE="$STATE_DIR/mbim_upstream"
@@ -563,6 +564,11 @@ untether_other_usb() {
     rm -f "$NCM_FLAG" "$STATE_DIR/ncm_iface" "$STATE_DIR/ncm_upstream" "$STATE_DIR/ncm_dns"
 }
 
+get_mbim_fastpath() {
+    v=$(cat "$MBIM_FASTPATH_FILE" 2>/dev/null | tr -dc '0-9')
+    [ "$v" = "1" ] && echo "1" || echo "0"
+}
+
 tune_mbim_link() {
     [ -d /sys/class/net/mbim0 ] || return 1
     raw_on=$(is_raw_mode)
@@ -572,20 +578,28 @@ tune_mbim_link() {
         agg_us=$(get_mbim_agg_us)
     fi
     max_ntb=$(get_mbim_max_ntb)
+    want_fp=$(get_mbim_fastpath)
     "$IP_BIN" link set dev mbim0 txqueuelen 3000 2>/dev/null || true
     for q in /sys/class/net/mbim0/queues/rx-*/rps_cpus /sys/class/net/mbim0/queues/tx-*/xps_cpus; do
         [ -w "$q" ] && echo 0 > "$q" 2>/dev/null || true
     done
     [ -w "$MBIM_FUNC/agg_us" ] && echo "$agg_us" > "$MBIM_FUNC/agg_us" 2>/dev/null || true
     [ -w "$MBIM_FUNC/max_ntb_size" ] && echo "$max_ntb" > "$MBIM_FUNC/max_ntb_size" 2>/dev/null || true
+    [ -w "$MBIM_FUNC/fastpath" ] && [ "$(cat "$MBIM_FUNC/fastpath" 2>/dev/null | tr -dc '0-9')" != "$want_fp" ] && \
+        echo "$want_fp" > "$MBIM_FUNC/fastpath" 2>/dev/null || true
     if [ -x "$TC_BIN" ]; then
         cur_q=$("$TC_BIN" qdisc show dev mbim0 2>/dev/null)
         if [ "$raw_on" = "1" ]; then
             printf '%s\n' "$cur_q" | grep -q 'qdisc pfifo_fast ' || "$TC_BIN" qdisc replace dev mbim0 root pfifo_fast 2>/dev/null || true
         else
             case "$cur_q" in
-                *"qdisc fq_codel "*"limit 4096p"*"quantum 300"*"target 3ms"*) ;;
-                *) "$TC_BIN" qdisc replace dev mbim0 root fq_codel limit 4096 flows 2048 target 3ms interval 40ms quantum 300 ecn 2>/dev/null || true ;;
+                *"qdisc fq_codel "*"limit 4096p"*"flows 2048"*"quantum 300"*"target 3ms"*) ;;
+                *)
+                    if ! "$TC_BIN" qdisc replace dev mbim0 root fq_codel limit 4096 flows 2048 target 3ms interval 40ms quantum 300 ecn 2>/dev/null; then
+                        "$TC_BIN" qdisc replace dev mbim0 root pfifo_fast 2>/dev/null || true
+                        "$TC_BIN" qdisc replace dev mbim0 root fq_codel limit 4096 flows 2048 target 3ms interval 40ms quantum 300 ecn 2>/dev/null || true
+                    fi
+                    ;;
             esac
         fi
     fi
@@ -724,9 +738,11 @@ cmd_enable() {
     ext_ver=$(get_mbim_ext_ver)
     agg_us=$(get_mbim_agg_us)
     max_ntb=$(get_mbim_max_ntb)
+    want_fp=$(get_mbim_fastpath)
     [ -w "$MBIM_FUNC/ext_version" ] && echo "$ext_ver" > "$MBIM_FUNC/ext_version" 2>/dev/null || true
     [ -w "$MBIM_FUNC/agg_us" ] && echo "$agg_us" > "$MBIM_FUNC/agg_us" 2>/dev/null || true
     [ -w "$MBIM_FUNC/max_ntb_size" ] && echo "$max_ntb" > "$MBIM_FUNC/max_ntb_size" 2>/dev/null || true
+    [ -w "$MBIM_FUNC/fastpath" ] && echo "$want_fp" > "$MBIM_FUNC/fastpath" 2>/dev/null || true
 
     ln_ok=0
     lw=0

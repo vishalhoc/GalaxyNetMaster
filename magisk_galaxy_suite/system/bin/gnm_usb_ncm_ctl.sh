@@ -13,6 +13,7 @@ QMULT_FILE="$STATE_DIR/ncm_qmult"
 NCM_AGG_FILE="$STATE_DIR/ncm_agg_us"
 NCM_MAX_NTB_FILE="$STATE_DIR/ncm_max_ntb_size"
 NCM_QDISC_FILE="$STATE_DIR/ncm_qdisc"
+NCM_FASTPATH_FILE="$STATE_DIR/ncm_fastpath"
 NCM_RECON_TS_FILE="$STATE_DIR/ncm_recon_ts"
 OLD_PID_FILE="$STATE_DIR/ncm_dhcp.pid"
 OLD_UDHCPD_CONF="$STATE_DIR/ncm_udhcpd.conf"
@@ -23,6 +24,7 @@ DNS_FILE="$STATE_DIR/ncm_dns"
 LOG_FILE="/data/local/tmp/galaxy_suite_ncm.log"
 LOCK_FILE="$STATE_DIR/ncm_busy.lock"
 HELPER_SRC="/data/adb/modules/galaxy_suite_companion/system/bin/tethering_iface_ctl.jar"
+BRIDGE_JAR="/data/adb/modules/galaxy_suite_companion/system/bin/tether_bridge.jar"
 TETHERING_CP="/apex/com.android.tethering/javalib/framework-tethering.jar:/apex/com.android.tethering/javalib/framework-connectivity.jar"
 TC_BIN="/data/adb/modules/galaxy_suite_companion/system/bin/tc"
 [ -x "$TC_BIN" ] || TC_BIN="$(command -v tc 2>/dev/null)"
@@ -108,6 +110,11 @@ cmd_set_max_ntb() {
     echo "OK|NCM max NTB size set to ${val} bytes."
 }
 
+get_ncm_fastpath() {
+    v=$(cat "$NCM_FASTPATH_FILE" 2>/dev/null | tr -dc '0-9')
+    [ "$v" = "1" ] && echo "1" || echo "0"
+}
+
 cmd_set_fastpath() {
     val=$(printf '%s' "$1" | tr -dc '0-9')
     case "$val" in
@@ -119,8 +126,9 @@ cmd_set_fastpath() {
         exit 1
     fi
     echo "$val" > "$NCM_FUNC/fastpath" 2>/dev/null || { echo "ERROR|Failed writing fastpath=$val"; exit 1; }
-    log_ncm "Set ncm fastpath=$val"
-    echo "OK|NCM dpmaif/ccmni fast-path set to $val (live)."
+    printf '%s\n' "$val" > "$NCM_FASTPATH_FILE"
+    log_ncm "Set and persisted ncm fastpath=$val"
+    echo "OK|NCM dpmaif/ccmni fast-path set to $val (live + persisted)."
 }
 
 cmd_set_qdisc() {
@@ -264,6 +272,12 @@ tether_ctl() {
     su 1000 -c "CLASSPATH=$TETHERING_CP:$helper app_process /system/bin TetheringInterfaceControl $action $iface" 2>&1
 }
 
+tether_bridge_ctl() {
+    action="$1" # start | stop
+    [ -r "$BRIDGE_JAR" ] || return 1
+    CLASSPATH="$TETHERING_CP:$BRIDGE_JAR" app_process /system/bin TetherBridge "$action" 2>&1
+}
+
 is_android_tethered() {
     dumpsys tethering 2>/dev/null | grep -Fq "$1 - TetheredState"
 }
@@ -337,6 +351,9 @@ tune_ncm_link() {
         [ -w "$NCM_FUNC/agg_us" ] && echo "$(get_ncm_agg_us)" > "$NCM_FUNC/agg_us" 2>/dev/null || true
     fi
     [ -w "$NCM_FUNC/max_ntb_size" ] && echo "$(get_ncm_max_ntb)" > "$NCM_FUNC/max_ntb_size" 2>/dev/null || true
+    want_fp=$(get_ncm_fastpath)
+    [ -w "$NCM_FUNC/fastpath" ] && [ "$(cat "$NCM_FUNC/fastpath" 2>/dev/null | tr -dc '0-9')" != "$want_fp" ] && \
+        echo "$want_fp" > "$NCM_FUNC/fastpath" 2>/dev/null || true
     if [ -x "$TC_BIN" ]; then
         if [ "$raw_on" = "1" ]; then
             want_q="pfifo_fast"
@@ -356,8 +373,13 @@ tune_ncm_link() {
                 ;;
             *)
                 case "$cur_q" in
-                    *"qdisc fq_codel "*"limit 4096p"*"quantum 300"*"target 3ms"*) ;;
-                    *) "$TC_BIN" qdisc replace dev "$ncm_if" root fq_codel limit 4096 flows 2048 target 3ms interval 40ms quantum 300 ecn 2>/dev/null || true ;;
+                    *"qdisc fq_codel "*"limit 4096p"*"flows 2048"*"quantum 300"*"target 3ms"*) ;;
+                    *)
+                        if ! "$TC_BIN" qdisc replace dev "$ncm_if" root fq_codel limit 4096 flows 2048 target 3ms interval 40ms quantum 300 ecn 2>/dev/null; then
+                            "$TC_BIN" qdisc replace dev "$ncm_if" root pfifo_fast 2>/dev/null || true
+                            "$TC_BIN" qdisc replace dev "$ncm_if" root fq_codel limit 4096 flows 2048 target 3ms interval 40ms quantum 300 ecn 2>/dev/null || true
+                        fi
+                        ;;
                 esac
                 ;;
         esac
@@ -376,25 +398,26 @@ ensure_native_tether() {
     "$IP_BIN" link set dev "$ncm_if" up 2>/dev/null || true
     sleep 0.2
 
-    # Ask Android's native Tethering service to own the interface.
-    # If Android reports TetheredState yet the interface lost its IPv4, cycle untether -> tether cleanly.
+    # Ask Android's native Tethering service to own eth0 via TetherBridge (TETHERING_ETHERNET).
+    # Legacy TetheringManager.tether/untether returns 3 (unsupported) on eth0 once created.
     cur_ip=$("$IP_BIN" -4 addr show dev "$ncm_if" 2>/dev/null | awk '/inet /{print $2}' | head -n 1)
     if is_android_tethered "$ncm_if" && [ -z "$cur_ip" ]; then
-        u_out=$(tether_ctl untether "$ncm_if" || true)
-        log_ncm "Cleared stale TetheredState on $ncm_if (no IPv4): $(printf '%s' "$u_out" | tr '\n' ' ')"
-        uw=0
-        while is_android_tethered "$ncm_if" && [ "$uw" -lt 6 ]; do
-            sleep 0.5
-            uw=$((uw + 1))
-        done
+        b_stop=$(tether_bridge_ctl stop || true)
+        log_ncm "Stopped stale Ethernet tether on $ncm_if (no IPv4): $(printf '%s' "$b_stop" | tr '\n' ' ')"
+        sleep 0.5
         "$IP_BIN" link set dev "$ncm_if" up 2>/dev/null || true
     fi
     if ! is_android_tethered "$ncm_if" || [ -z "$cur_ip" ]; then
-        out=$(tether_ctl tether "$ncm_if" || true)
-        log_ncm "Requested native Android tether on $ncm_if: $(printf '%s' "$out" | tr '\n' ' ')"
+        if [ "$ncm_if" = "eth0" ] && [ -r "$BRIDGE_JAR" ]; then
+            out=$(tether_bridge_ctl start || true)
+            log_ncm "Started TetherBridge on $ncm_if: $(printf '%s' "$out" | tr '\n' ' ')"
+        else
+            out=$(tether_ctl tether "$ncm_if" || true)
+            log_ncm "Requested native Android tether on $ncm_if: $(printf '%s' "$out" | tr '\n' ' ')"
+        fi
     fi
 
-    # Wait up to 8s for TetheredState + IPv4 address (retry once if interface was briefly down)
+    # Wait up to 8s for TetheredState + IPv4 address (retry TetherBridge once if needed)
     w=0
     retried_up=0
     ip_addr=""
@@ -403,12 +426,18 @@ ensure_native_tether() {
         if is_android_tethered "$ncm_if" && [ -n "$ip_addr" ]; then
             break
         fi
-        if [ "$w" -eq 5 ] && [ "$retried_up" -eq 0 ] && [ -z "$ip_addr" ]; then
+        if [ "$w" -eq 6 ] && [ "$retried_up" -eq 0 ] && [ -z "$ip_addr" ]; then
             retried_up=1
             "$IP_BIN" link set dev "$ncm_if" up 2>/dev/null || true
-            tether_ctl untether "$ncm_if" >/dev/null 2>&1 || true
-            sleep 0.4
-            tether_ctl tether "$ncm_if" >/dev/null 2>&1 || true
+            if [ "$ncm_if" = "eth0" ] && [ -r "$BRIDGE_JAR" ]; then
+                tether_bridge_ctl stop >/dev/null 2>&1 || true
+                sleep 0.4
+                tether_bridge_ctl start >/dev/null 2>&1 || true
+            else
+                tether_ctl untether "$ncm_if" >/dev/null 2>&1 || true
+                sleep 0.4
+                tether_ctl tether "$ncm_if" >/dev/null 2>&1 || true
+            fi
         fi
         sleep 0.5
         w=$((w + 1))
@@ -431,9 +460,9 @@ ensure_native_tether() {
 cmd_cleanup() {
     cleanup_legacy_ncm_net
     set_upstream_gro on
+    [ -r "$BRIDGE_JAR" ] && tether_bridge_ctl stop >/dev/null 2>&1 || true
     for iface in eth0 usb0; do
         if [ -d "/sys/class/net/$iface" ]; then
-            is_android_tethered "$iface" && tether_ctl untether "$iface" >/dev/null 2>&1 || true
             "$IP_BIN" addr flush dev "$iface" 2>/dev/null || true
             "$IP_BIN" link set dev "$iface" down 2>/dev/null || true
         fi
@@ -446,14 +475,12 @@ restore_rndis_gadget() {
     log_ncm "Restoring stock RNDIS+ADB gadget (keep_flag=$keep_flag)"
     cleanup_legacy_ncm_net
     set_upstream_gro on
+    [ -r "$BRIDGE_JAR" ] && tether_bridge_ctl stop >/dev/null 2>&1 || true
     if [ "$keep_flag" != "1" ]; then
         rm -f "$FLAG_FILE" "$IFACE_FILE" "$UP_FILE" "$DNS_FILE"
     fi
 
     cur_if=$(get_ncm_iface || true)
-    if [ -n "$cur_if" ] && is_android_tethered "$cur_if"; then
-        tether_ctl untether "$cur_if" >/dev/null 2>&1 || true
-    fi
     if [ -n "$cur_if" ] && [ -d "/sys/class/net/$cur_if" ]; then
         "$IP_BIN" addr flush dev "$cur_if" 2>/dev/null || true
         "$IP_BIN" link set dev "$cur_if" down 2>/dev/null || true

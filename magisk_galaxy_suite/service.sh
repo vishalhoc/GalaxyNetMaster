@@ -260,7 +260,9 @@ apply_rndis_tuning() {
         v=$(sed -n 's/^qmult=//p' "$RNDIS_CONF" | tail -n 1); case "$v" in ''|*[!0-9]*) ;; *) [ "$v" -ge 4 ] && [ "$v" -le 128 ] && RNDIS_QMULT=$v ;; esac
     fi
     [ -w /sys/module/usb_f_rndis/parameters/rndis_dl_max_pkt_per_xfer ] && [ "$(cat /sys/module/usb_f_rndis/parameters/rndis_dl_max_pkt_per_xfer 2>/dev/null)" != "$DL_PKT" ] && echo "$DL_PKT" > /sys/module/usb_f_rndis/parameters/rndis_dl_max_pkt_per_xfer 2>/dev/null || true
+    [ -w /sys/module/f_rndis/parameters/rndis_dl_max_pkt_per_xfer ] && [ "$(cat /sys/module/f_rndis/parameters/rndis_dl_max_pkt_per_xfer 2>/dev/null)" != "$DL_PKT" ] && echo "$DL_PKT" > /sys/module/f_rndis/parameters/rndis_dl_max_pkt_per_xfer 2>/dev/null || true
     [ -w /sys/module/usb_f_rndis/parameters/rndis_ul_max_pkt_per_xfer ] && [ "$(cat /sys/module/usb_f_rndis/parameters/rndis_ul_max_pkt_per_xfer 2>/dev/null)" != "$UL_PKT" ] && echo "$UL_PKT" > /sys/module/usb_f_rndis/parameters/rndis_ul_max_pkt_per_xfer 2>/dev/null || true
+    [ -w /sys/module/f_rndis/parameters/rndis_ul_max_pkt_per_xfer ] && [ "$(cat /sys/module/f_rndis/parameters/rndis_ul_max_pkt_per_xfer 2>/dev/null)" != "$UL_PKT" ] && echo "$UL_PKT" > /sys/module/f_rndis/parameters/rndis_ul_max_pkt_per_xfer 2>/dev/null || true
     [ -w /sys/module/u_ether/parameters/rndis_gso ] && [ "$(cat /sys/module/u_ether/parameters/rndis_gso 2>/dev/null)" != "$RNDIS_GSO" ] && echo "$RNDIS_GSO" > /sys/module/u_ether/parameters/rndis_gso 2>/dev/null || true
     [ -w /sys/module/u_ether/parameters/tx_wakeup_threshold ] && [ "$(cat /sys/module/u_ether/parameters/tx_wakeup_threshold 2>/dev/null)" != "$TX_WAKE" ] && echo "$TX_WAKE" > /sys/module/u_ether/parameters/tx_wakeup_threshold 2>/dev/null || true
     if [ -n "$RNDIS_QMULT" ]; then
@@ -270,14 +272,30 @@ apply_rndis_tuning() {
         [ -w /config/usb_gadget/g1/functions/rndis.gs4/qmult ] && [ "$(cat /config/usb_gadget/g1/functions/rndis.gs4/qmult 2>/dev/null)" != "$SAFE_QMULT" ] && echo "$SAFE_QMULT" > /config/usb_gadget/g1/functions/rndis.gs4/qmult 2>/dev/null || true
     fi
 }
-apply_rndis_tuning
-if [ -d /sys/class/net/rndis0 ]; then
-    if [ -f "$ETH_STATE/ultra_stable_profile" ]; then
-        ip link set dev rndis0 txqueuelen 2000 2>/dev/null || true
-    else
-        ip link set dev rndis0 txqueuelen 1000 2>/dev/null || true
+tune_rndis_link() {
+    [ -d /sys/class/net/rndis0 ] || return 0
+    ip link set dev rndis0 txqueuelen 3000 2>/dev/null || true
+    for q in /sys/class/net/rndis0/queues/rx-*/rps_cpus /sys/class/net/rndis0/queues/tx-*/xps_cpus; do
+        [ -w "$q" ] && echo 0 > "$q" 2>/dev/null || true
+    done
+    local tc_bin="$MODDIR/system/bin/tc"
+    [ -x "$tc_bin" ] || tc_bin="$(command -v tc 2>/dev/null)"
+    if [ -x "$tc_bin" ]; then
+        local cur_q
+        cur_q=$("$tc_bin" qdisc show dev rndis0 2>/dev/null)
+        case "$cur_q" in
+            *"qdisc fq_codel "*"limit 4096p"*"flows 2048"*"quantum 300"*"target 3ms"*) ;;
+            *)
+                if ! "$tc_bin" qdisc replace dev rndis0 root fq_codel limit 4096 flows 2048 target 3ms interval 40ms quantum 300 ecn 2>/dev/null; then
+                    "$tc_bin" qdisc replace dev rndis0 root pfifo_fast 2>/dev/null || true
+                    "$tc_bin" qdisc replace dev rndis0 root fq_codel limit 4096 flows 2048 target 3ms interval 40ms quantum 300 ecn 2>/dev/null || true
+                fi
+                ;;
+        esac
     fi
-fi
+}
+apply_rndis_tuning
+tune_rndis_link
 
 # Steer network packet processing to CPUs 2-7 (mask fc) unless overridden, ultra_stable_profile active,
 # or single-queue USB gadget (mbim0 / NCM eth0) which performs best with RPS=0
@@ -1181,6 +1199,9 @@ setup_eth0_tether() {
         return 0
     fi
     [ -d /sys/class/net/eth0 ] || return 0
+    if [ "$(cat /sys/class/net/eth0/address 2>/dev/null)" = "02:4e:43:4d:00:01" ]; then
+        return 0
+    fi
     ip link set dev eth0 up 2>/dev/null
     if should_apply_profile_group rps_steering; then
         echo "c0" > /sys/class/net/eth0/queues/rx-0/rps_cpus 2>/dev/null
@@ -1671,6 +1692,8 @@ fi
         if [ ! -e /data/local/tmp/galaxy_net_master_usb_boot_media.state ] && [ "$PREF_PROTO" = "RNDIS" ]; then
             fix_usbeth
             setup_eth0_tether
+            apply_rndis_tuning
+            tune_rndis_link
         fi
         maint_ticks=$((maint_ticks + 1))
         if [ "$maint_ticks" -ge 5 ]; then
