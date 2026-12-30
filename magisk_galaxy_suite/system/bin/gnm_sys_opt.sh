@@ -32,4 +32,6 @@ sysctl -w net.ipv4.tcp_keepalive_time=45 >/dev/null 2>&1 || true
 sysctl -w net.ipv4.tcp_keepalive_intvl=15 >/dev/null 2>&1 || true
 sysctl -w net.ipv4.tcp_keepalive_probes=6 >/dev/null 2>&1 || true
 sysctl -w net.ipv4.ip_local_port_range="10240 65535" >/dev/null 2>&1 || true
+# 6. Keep timers off busy USB (cpu6) and modem DPMAIF (cpu7) IRQ cores
+sysctl -w kernel.timer_migration=0 >/dev/null 2>&1 || true
 exit 0
