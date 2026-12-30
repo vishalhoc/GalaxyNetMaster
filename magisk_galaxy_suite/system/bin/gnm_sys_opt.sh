@@ -11,4 +11,10 @@
 for b in sda sdb sdc; do
   [ -w /sys/block/$b/queue/iostats ] && echo 0 > /sys/block/$b/queue/iostats 2>/dev/null || true
 done
+# 4. Realtime/music/streaming UDP & netdev buffering (prevents socket/ring drops under bursts)
+sysctl -w net.core.netdev_max_backlog=8192 >/dev/null 2>&1 || true
+sysctl -w net.core.rmem_default=524288 >/dev/null 2>&1 || true
+sysctl -w net.core.wmem_default=524288 >/dev/null 2>&1 || true
+sysctl -w net.ipv4.udp_rmem_min=65536 >/dev/null 2>&1 || true
+sysctl -w net.ipv4.udp_wmem_min=65536 >/dev/null 2>&1 || true
 exit 0

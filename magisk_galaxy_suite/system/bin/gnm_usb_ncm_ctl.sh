@@ -327,7 +327,7 @@ tune_ncm_link() {
     raw_on=$(is_raw_mode)
     set_upstream_gro off
     # Never flush IP addresses — Android Tethering owns DHCP/IP/NAT/BPF offload!
-    "$IP_BIN" link set dev "$ncm_if" txqueuelen 2500 2>/dev/null || true
+    "$IP_BIN" link set dev "$ncm_if" txqueuelen 3000 2>/dev/null || true
     for q in /sys/class/net/"$ncm_if"/queues/rx-*/rps_cpus /sys/class/net/"$ncm_if"/queues/tx-*/xps_cpus; do
         [ -w "$q" ] && echo 0 > "$q" 2>/dev/null || true
     done
@@ -349,15 +349,15 @@ tune_ncm_link() {
                 printf '%s\n' "$cur_q" | grep -q 'qdisc fq_pie ' || "$TC_BIN" qdisc replace dev "$ncm_if" root fq_pie limit 1024 target 5ms 2>/dev/null || true
                 ;;
             cake)
-                printf '%s\n' "$cur_q" | grep -q 'qdisc cake ' || "$TC_BIN" qdisc replace dev "$ncm_if" root cake besteffort nat rtt 20ms 2>/dev/null || true
+                printf '%s\n' "$cur_q" | grep -q 'qdisc cake ' || "$TC_BIN" qdisc replace dev "$ncm_if" root cake diffserv4 nat rtt 20ms 2>/dev/null || true
                 ;;
             pfifo_fast)
                 printf '%s\n' "$cur_q" | grep -q 'qdisc pfifo_fast ' || "$TC_BIN" qdisc replace dev "$ncm_if" root pfifo_fast 2>/dev/null || true
                 ;;
             *)
                 case "$cur_q" in
-                    *"qdisc fq_codel "*"limit 2048p"*"target 5ms"*) ;;
-                    *) "$TC_BIN" qdisc replace dev "$ncm_if" root fq_codel limit 2048 target 5ms interval 50ms quantum 1514 ecn 2>/dev/null || true ;;
+                    *"qdisc fq_codel "*"limit 4096p"*"quantum 300"*"target 3ms"*) ;;
+                    *) "$TC_BIN" qdisc replace dev "$ncm_if" root fq_codel limit 4096 flows 2048 target 3ms interval 40ms quantum 300 ecn 2>/dev/null || true ;;
                 esac
                 ;;
         esac

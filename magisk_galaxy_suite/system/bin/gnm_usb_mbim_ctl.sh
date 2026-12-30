@@ -572,7 +572,7 @@ tune_mbim_link() {
         agg_us=$(get_mbim_agg_us)
     fi
     max_ntb=$(get_mbim_max_ntb)
-    "$IP_BIN" link set dev mbim0 txqueuelen 2500 2>/dev/null || true
+    "$IP_BIN" link set dev mbim0 txqueuelen 3000 2>/dev/null || true
     for q in /sys/class/net/mbim0/queues/rx-*/rps_cpus /sys/class/net/mbim0/queues/tx-*/xps_cpus; do
         [ -w "$q" ] && echo 0 > "$q" 2>/dev/null || true
     done
@@ -584,8 +584,8 @@ tune_mbim_link() {
             printf '%s\n' "$cur_q" | grep -q 'qdisc pfifo_fast ' || "$TC_BIN" qdisc replace dev mbim0 root pfifo_fast 2>/dev/null || true
         else
             case "$cur_q" in
-                *"qdisc fq_codel "*"limit 2048p"*"target 5ms"*) ;;
-                *) "$TC_BIN" qdisc replace dev mbim0 root fq_codel limit 2048 target 5ms interval 50ms quantum 1514 ecn 2>/dev/null || true ;;
+                *"qdisc fq_codel "*"limit 4096p"*"quantum 300"*"target 3ms"*) ;;
+                *) "$TC_BIN" qdisc replace dev mbim0 root fq_codel limit 4096 flows 2048 target 3ms interval 40ms quantum 300 ecn 2>/dev/null || true ;;
             esac
         fi
     fi
@@ -617,7 +617,7 @@ setup_mbim_net() {
 
     # Clean old rules/addresses first, then bring mbim0 up ONCE with fq_codel + MTU
     cleanup_mbim_net
-    "$IP_BIN" link set dev mbim0 mtu "$up_mtu" txqueuelen 2500 2>/dev/null || true
+    "$IP_BIN" link set dev mbim0 mtu "$up_mtu" txqueuelen 3000 2>/dev/null || true
     tune_mbim_link
     "$IP_BIN" link set dev mbim0 up 2>/dev/null || return 1
     "$IP_BIN" addr add "$MBIM_GW/24" dev mbim0 2>/dev/null || true
@@ -801,7 +801,7 @@ cmd_enable() {
         [ "$keep_on_fail" = "1" ] || cmd_disable >/dev/null 2>&1 || true
         exit 9
     }
-    echo "OK|CDC-MBIM active on mbim0 ($MBIM_GW/24 → $MBIM_CLIENT) · ext=$ext_ver · agg_us=$agg_us · fq_codel 5ms/50ms/2048 ecn · ADB=$(has_adb_link && echo 1 || echo 0)"
+    echo "OK|CDC-MBIM active on mbim0 ($MBIM_GW/24 → $MBIM_CLIENT) · ext=$ext_ver · agg_us=$agg_us · fq_codel 3ms/40ms/q300/4096 ecn · ADB=$(has_adb_link && echo 1 || echo 0)"
 }
 
 cmd_reconcile() {
