@@ -1689,9 +1689,21 @@ fi
                 resetprop "$mprop" 0 2>/dev/null || setprop "$mprop" 0 2>/dev/null || true
             fi
             local need_down=0
-            if [ "$(settings get system "$vkey" 2>/dev/null | tr -dc '0-9')" != "1" ]; then
-                settings put system "$vkey" 1 2>/dev/null || true
-                settings put system "$tkey" 1 2>/dev/null || true
+            local xml="/data/user_de/0/com.sec.imsservice/shared_prefs/imsswitch_$sl.xml"
+            if [ -f "$xml" ] && grep -q 'name="enableIms" value="true"' "$xml" 2>/dev/null; then
+                sed -i \
+                    -e 's/\(<boolean name="enableIms" value="\)true\("\)/\1false\2/' \
+                    -e 's/\(<boolean name="enableServiceVolte" value="\)true\("\)/\1false\2/' \
+                    -e 's/\(<boolean name="enableServiceVowifi" value="\)true\("\)/\1false\2/' \
+                    -e 's/\(<boolean name="mmtel" value="\)true\("\)/\1false\2/' \
+                    -e 's/\(<boolean name="mmtel-video" value="\)true\("\)/\1false\2/' \
+                    "$xml" 2>/dev/null || true
+                [ "$sl" = "1" ] && sed -i 's/\(<int name="voicecall_type_RJIL_IN" value="\)0\("\)/\11\2/' "$xml" 2>/dev/null || true
+                chown system:system "$xml" 2>/dev/null || true
+                chmod 660 "$xml" 2>/dev/null || true
+                local ipid
+                ipid=$(pidof com.sec.imsservice 2>/dev/null)
+                [ -n "$ipid" ] && kill -9 "$ipid" 2>/dev/null || true
                 need_down=1
             fi
             if [ -d "/sys/class/net/$iif" ]; then
@@ -1702,7 +1714,9 @@ fi
                 fi
             fi
             if [ "$need_down" = "1" ]; then
-                cmd phone ims disable -s "$sl" 2>/dev/null || true
+                settings put system "$vkey" 1 2>/dev/null || true
+                settings put system "$tkey" 1 2>/dev/null || true
+                cmd phone ims disable -s "$sl" </dev/null 2>/dev/null || true
                 if [ -d "/sys/class/net/$iif" ]; then
                     /system/bin/ip -6 addr flush dev "$iif" scope global 2>/dev/null || true
                     /system/bin/ip link set dev "$iif" down 2>/dev/null || true

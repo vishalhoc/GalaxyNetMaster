@@ -530,7 +530,10 @@ object NetMgr {
               [ -d "/sys/class/net/${'$'}iif" ] && ip6=${'$'}(/system/bin/ip -6 addr show dev "${'$'}iif" scope global 2>/dev/null | awk '/inet6 /{print ${'$'}2}' | head -n 1)
               isdd=0
               [ -n "${'$'}sid" ] && [ "${'$'}sid" = "${'$'}ddsub" ] && isdd=1
-              echo "SLOT|${'$'}idx|${'$'}{sid:--1}|${'$'}cn|${'$'}dif|${'$'}iif|${'$'}up|${'$'}ip6|${'$'}{vt:-0}|${'$'}isdd"
+              forced_off=0
+              grep -qx "${'$'}idx" /data/adb/galaxy_suite_companion/volte_off_slots 2>/dev/null && forced_off=1
+              grep -q 'name="enableIms" value="false"' "/data/user_de/0/com.sec.imsservice/shared_prefs/imsswitch_${'$'}idx.xml" 2>/dev/null && forced_off=1
+              echo "SLOT|${'$'}idx|${'$'}{sid:--1}|${'$'}cn|${'$'}dif|${'$'}iif|${'$'}up|${'$'}ip6|${'$'}{vt:-0}|${'$'}isdd|${'$'}forced_off"
             done
             """.trimIndent()
         ).stdout.trim()
@@ -540,6 +543,7 @@ object NetMgr {
             if (p.size < 10) null else {
                 val idx = p[1].toIntOrNull() ?: return@mapNotNull null
                 val vt = p[8].toIntOrNull() ?: 0
+                val forcedOff = p.getOrNull(10) == "1"
                 val up = p[6] == "1"
                 VolteSlotStatus(
                     slotIndex = idx,
@@ -549,7 +553,7 @@ object NetMgr {
                     imsIface = p[5],
                     imsUp = up,
                     imsIp6 = p[7],
-                    enabled = vt == 0,
+                    enabled = !forcedOff && vt == 0,
                     voicecallType = vt,
                     isDefaultData = p[9] == "1"
                 )
@@ -590,10 +594,33 @@ object NetMgr {
             [ -z "${'$'}iif" ] && iif="$fallbackIms"
             printf '%s\n' "${'$'}iif" > "${'$'}CACHE_IF" 2>/dev/null || true
 
+            # Patch Samsung per-slot imsswitch_N.xml (stops RegiGvnRjil from re-bringing Jio rmnet5 UP!)
+            XML="/data/user_de/0/com.sec.imsservice/shared_prefs/imsswitch_$slotIndex.xml"
+            BAK="${'$'}STATE_DIR/imsswitch_$slotIndex.xml.bak"
+            XML_BOOL="true"
+            [ "$vt" = "1" ] && XML_BOOL="false"
+            OLD_BOOL="false"
+            [ "$vt" = "1" ] && OLD_BOOL="true"
+            if [ -f "${'$'}XML" ]; then
+              [ -f "${'$'}BAK" ] || cp -p "${'$'}XML" "${'$'}BAK" 2>/dev/null || true
+              sed -i \
+                -e "s/\(<boolean name=\"enableIms\" value=\"\)${'$'}OLD_BOOL\(\"\)/\1${'$'}XML_BOOL\2/" \
+                -e "s/\(<boolean name=\"enableServiceVolte\" value=\"\)${'$'}OLD_BOOL\(\"\)/\1${'$'}XML_BOOL\2/" \
+                -e "s/\(<boolean name=\"enableServiceVowifi\" value=\"\)${'$'}OLD_BOOL\(\"\)/\1${'$'}XML_BOOL\2/" \
+                -e "s/\(<boolean name=\"mmtel\" value=\"\)${'$'}OLD_BOOL\(\"\)/\1${'$'}XML_BOOL\2/" \
+                -e "s/\(<boolean name=\"mmtel-video\" value=\"\)${'$'}OLD_BOOL\(\"\)/\1${'$'}XML_BOOL\2/" \
+                "${'$'}XML" 2>/dev/null || true
+              if [ "$slotIndex" -eq 1 ]; then
+                sed -i "s/\(<int name=\"voicecall_type_RJIL_IN\" value=\"\)[01]\(\"\)/\1$vt\2/" "${'$'}XML" 2>/dev/null || true
+              fi
+              chown system:system "${'$'}XML" 2>/dev/null || true
+              chmod 660 "${'$'}XML" 2>/dev/null || true
+            fi
+
             settings put system $settingKey $vt 2>/dev/null || true
             settings put system $videoKey $vt 2>/dev/null || true
             resetprop $mmtelProp "$flag" 2>/dev/null || setprop $mmtelProp "$flag" 2>/dev/null || true
-            cmd phone ims $imsCmd -s $slotIndex 2>/dev/null || true
+            cmd phone ims $imsCmd -s $slotIndex </dev/null 2>/dev/null || true
 
             # Persist disabled slots so service.sh guardian keeps SIM 2 (e.g. Jio IMS rmnet5) permanently off
             tmp_off="${'$'}OFF_FILE.tmp"
@@ -616,6 +643,11 @@ object NetMgr {
             resetprop persist.vendor.mtk.volte.enable "${'$'}any_on" 2>/dev/null || setprop persist.vendor.mtk.volte.enable "${'$'}any_on" 2>/dev/null || true
             if [ "$slotIndex" -eq 0 ]; then
               settings put system prefered_ims_call $flag 2>/dev/null || true
+            fi
+            # Restart persistent com.sec.imsservice so it reloads imsswitch_N.xml cleanly (am force-stop ignores persistent apps)
+            IMS_PID=${'$'}(pidof com.sec.imsservice 2>/dev/null)
+            if [ -n "${'$'}IMS_PID" ]; then
+              kill -9 ${'$'}IMS_PID 2>/dev/null || true
             fi
             if [ -d "/sys/class/net/${'$'}iif" ]; then
               if [ "$vt" = "1" ]; then
