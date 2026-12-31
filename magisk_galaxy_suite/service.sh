@@ -1665,12 +1665,40 @@ fi
         done
         return 0
     }
+    enforce_volte_off_slots() {
+        local off_file="$ETH_STATE/volte_off_slots"
+        [ -s "$off_file" ] || return 0
+        while read -r sl; do
+            case "$sl" in 0|1) ;; *) continue ;; esac
+            local fb="rmnet1" vkey="voicecall_type" mprop="persist.sys.ims.supportmmtel1"
+            if [ "$sl" = "1" ]; then
+                fb="rmnet5"; vkey="voicecall_type2"; mprop="persist.sys.ims.supportmmtel2"
+            fi
+            local iif=""
+            [ -r "$ETH_STATE/ims_iface_slot$sl" ] && iif=$(cat "$ETH_STATE/ims_iface_slot$sl" 2>/dev/null | tr -d ' \r\n')
+            [ -z "$iif" ] && iif="$fb"
+            if [ "$(getprop "$mprop" 2>/dev/null)" != "0" ]; then
+                resetprop "$mprop" 0 2>/dev/null || setprop "$mprop" 0 2>/dev/null || true
+            fi
+            if [ -d "/sys/class/net/$iif" ]; then
+                local flg
+                flg=$(cat "/sys/class/net/$iif/flags" 2>/dev/null)
+                if [ -n "$flg" ] && [ $((flg & 1)) -ne 0 ]; then
+                    settings put system "$vkey" 1 2>/dev/null || true
+                    cmd phone ims disable -s "$sl" 2>/dev/null || true
+                    /system/bin/ip -6 addr flush dev "$iif" scope global 2>/dev/null || true
+                    /system/bin/ip link set dev "$iif" down 2>/dev/null || true
+                fi
+            fi
+        done < "$off_file"
+    }
     while true; do
         if is_screen_on; then
             sleep 8
         else
             sleep 20
         fi
+        enforce_volte_off_slots
         PREF_PROTO=$(cat "$ETH_STATE/usb_preferred_protocol" 2>/dev/null | tr -d ' \r\n')
         if [ -z "$PREF_PROTO" ]; then
             if [ "$(cat "$ETH_STATE/usb_mbim_mode" 2>/dev/null)" = "1" ]; then PREF_PROTO="MBIM"

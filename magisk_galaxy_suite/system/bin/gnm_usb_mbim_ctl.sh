@@ -370,24 +370,32 @@ tune_active_cellular_aqm() {
 }
 
 cmd_switch_sim() {
-    slot=$(printf '%s' "$1" | tr -dc '0-9')
-    case "$slot" in
+    req_slot=$(printf '%s' "$1" | tr -dc '0-9')
+    case "$req_slot" in
         0|1) ;;
         *) echo "ERROR|Usage: switch-sim <0|1>"; exit 1 ;;
     esac
-    subid=$(dumpsys isub 2>/dev/null | grep '{id=' | grep "simSlotIndex=$slot" | head -n 1 | sed -n 's/.*{id=\([0-9]*\).*/\1/p')
-    if [ -z "$subid" ]; then
-        echo "ERROR|No active subscription found for SIM slot $slot."
+    req_subid=$(dumpsys isub 2>/dev/null | grep '{id=' | grep "simSlotIndex=$req_slot" | head -n 1 | sed -n 's/.*{id=\([0-9]*\).*/\1/p')
+    if [ -z "$req_subid" ]; then
+        echo "ERROR|No active subscription found for SIM slot $req_slot."
         exit 2
     fi
-    settings put global multi_sim_data_call "$subid" 2>/dev/null || true
-    am broadcast -a android.intent.action.ACTION_DEFAULT_DATA_SUBSCRIPTION_CHANGED --ei subscription "$subid" >/dev/null 2>&1 || true
-    log_mbim "Switched default data SIM -> slot=$slot subId=$subid"
-    sleep 2
+    settings put global multi_sim_data_call "$req_subid" 2>/dev/null || true
+    settings put global multi_sim_data_call_slot "$req_slot" 2>/dev/null || true
+    am broadcast -a android.intent.action.ACTION_DEFAULT_DATA_SUBSCRIPTION_CHANGED --ei subscription "$req_subid" >/dev/null 2>&1 || true
+    log_mbim "Switched default data SIM -> slot=$req_slot subId=$req_subid"
+    # Wait up to 8s for Android to move connectivity to the target slot, then hot-reload (never kill gnm_mbimd!)
+    i=0
+    while [ "$i" -lt 8 ]; do
+        sleep 1
+        cur_sub=$(dumpsys connectivity 2>/dev/null | grep 'NetworkAgentInfo{' | grep 'Transports: CELLULAR' | grep 'INTERNET' | grep 'CONNECTED' | head -n 1 | grep -oE 'mSubId = [0-9]+' | head -n 1 | awk '{print $3}')
+        [ "$cur_sub" = "$req_subid" ] && break
+        i=$((i + 1))
+    done
     if [ "$(get_active_f1)" = "mbim.gs0" ] && [ -d /sys/class/net/mbim0 ]; then
-        setup_mbim_net >/dev/null 2>&1 || true
+        setup_mbim_net 0 >/dev/null 2>&1 || true
     fi
-    echo "OK|Switched data SIM to slot $slot (subId=$subid)."
+    echo "OK|Switched data SIM to slot $req_slot (subId=$req_subid)."
 }
 
 cmd_reset_sms_sync() {
@@ -455,8 +463,10 @@ resolve_active_cellular() {
             fi
         done
     fi
-    if [ -z "$up6" ]; then
+    if [ -z "$up6" ] && [ -z "$up_base" ]; then
+        ims_ifs=$(dumpsys connectivity 2>/dev/null | grep 'NetworkAgentInfo{' | grep 'Transports: CELLULAR' | grep 'IMS' | grep -oE 'InterfaceName: [^ ]+' | cut -d' ' -f2 | tr '\n' ' ')
         for d in $(ls /sys/class/net 2>/dev/null | grep -E '^(rmnet|ccmni)[0-9]+$' | sort); do
+            case " $ims_ifs rmnet1 rmnet5 " in *" $d "*) continue ;; esac
             if "$IP_BIN" -6 addr show dev "$d" scope global 2>/dev/null | grep -q 'inet6 '; then
                 if "$IP_BIN" -6 route show table "$d" 2>/dev/null | grep -q '^default '; then
                     up6="$d"; break
@@ -670,6 +680,7 @@ tune_mbim_link() {
 }
 
 setup_mbim_net() {
+    force_restart="${1:-0}"
     info=$(resolve_active_cellular)
     up4=$(printf '%s' "$info" | cut -d'|' -f1)
     up6=$(printf '%s' "$info" | cut -d'|' -f2)
@@ -692,6 +703,25 @@ setup_mbim_net() {
     bb=$(getprop gsm.version.baseband 2>/dev/null | cut -d, -f"$field" | sed 's/^ *//;s/ *$//')
     [ -z "$bb" ] && bb=$(getprop gsm.version.baseband 2>/dev/null | cut -d, -f1 | sed 's/^ *//;s/ *$//')
     [ -z "$bb" ] && bb="GNM-MBIM-4.0"
+
+    # Hot-reload if gnm_mbimd is already running & mbim0 is up: NEVER kill open Windows session!
+    d_pid=$(cat "$MBIM_PID" 2>/dev/null | tr -dc '0-9')
+    cur_ip=$("$IP_BIN" -4 addr show dev mbim0 2>/dev/null | awk '/inet /{print $2}' | head -n 1)
+    if [ "$force_restart" != "1" ] && [ -n "$d_pid" ] && kill -0 "$d_pid" 2>/dev/null && [ "$cur_ip" = "$MBIM_GW/24" ]; then
+        cur_mtu=$(cat /sys/class/net/mbim0/mtu 2>/dev/null | tr -dc '0-9')
+        [ "$cur_mtu" != "$up_mtu" ] && "$IP_BIN" link set dev mbim0 mtu "$up_mtu" 2>/dev/null || true
+        if [ "$v4only" != "1" ] && [ -n "$up6" ]; then
+            "$IP_BIN" -6 addr show dev mbim0 2>/dev/null | grep -q "$MBIM_GW6" || "$IP_BIN" -6 addr add "$MBIM_GW6/64" dev mbim0 2>/dev/null || true
+        fi
+        primary_up="${up4:-$up6}"
+        [ -n "$primary_up" ] && tune_active_cellular_aqm "$primary_up"
+        ensure_mbim_rules "$up4" "$up6"
+        printf '%s\n' "$primary_up" > "$MBIM_UP_FILE"
+        printf '%s|%s|%s|%s|%s|%s|%s|%s\n' "$up4" "$up6" "$up_mtu" "$slot" "$apn" "$plmn" "$dns1" "$dns2" > "$MBIM_SIG_FILE"
+        kill -USR1 "$d_pid" 2>/dev/null || true
+        log_mbim "MBIM hot-reloaded (USR1 pid=$d_pid): mtu=$up_mtu up4=$up4 up6=$up6 slot=$slot sub=$subid op='$op' plmn=$plmn apn=$apn dns=$dns1,$dns2 dns6=$dns6"
+        return 0
+    fi
 
     # Clean old rules/addresses first, then bring mbim0 up ONCE with fq_codel + MTU
     cleanup_mbim_net
@@ -877,7 +907,7 @@ cmd_enable() {
         exit 8
     fi
 
-    setup_mbim_net || {
+    setup_mbim_net 1 || {
         log_mbim "ERROR: setup_mbim_net failed"
         [ "$keep_on_fail" = "1" ] || cmd_disable >/dev/null 2>&1 || true
         exit 9
@@ -944,7 +974,7 @@ cmd_reconcile() {
     old_sig=$(cat "$MBIM_SIG_FILE" 2>/dev/null)
     if [ "$cur_ip" != "$MBIM_GW/24" ] || [ "$new_sig" != "$old_sig" ] || [ "$d_alive" -eq 0 ]; then
         log_mbim "Reconciling MBIM (ip=$cur_ip sig='$old_sig'->'$new_sig' daemon=$d_alive)"
-        setup_mbim_net >/dev/null 2>&1 || true
+        setup_mbim_net 0 >/dev/null 2>&1 || true
     else
         [ -n "$up4" ] && tune_active_cellular_aqm "$up4" || { [ -n "$up6" ] && tune_active_cellular_aqm "$up6"; }
         ensure_mbim_rules "$up4" "$up6"

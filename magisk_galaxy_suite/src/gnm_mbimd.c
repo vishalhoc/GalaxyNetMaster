@@ -196,6 +196,10 @@ static void write_pair(uint8_t *info, uint32_t pair_off, uint32_t *cursor, const
 static void read_cmd_line(const char *cmd, char *out, size_t out_sz);
 static void send_indicate(int fd, const uint8_t *uuid, uint32_t cid,
                           const uint8_t *info, uint32_t info_len);
+static uint32_t build_provider_struct(uint8_t *base, const char *plmn, uint32_t state,
+                                      const char *name, uint32_t rssi);
+static volatile sig_atomic_t g_refresh_now = 0;
+static time_t g_switch_grace_until = 0;
 
 static uint32_t get_utf16_str(const uint8_t *src, uint32_t byte_len, char *dst, size_t dst_sz) {
 	size_t o = 0;
@@ -240,66 +244,157 @@ static void refresh_dual_sim_info(void) {
 	}
 }
 
-static void emit_slot_changed_indications(int fd) {
-	uint8_t ind[256];
-	uint32_t cur = 40;
-	memset(ind, 0, sizeof(ind));
-	if (g_ext_ver >= 0x0400) {
+static void emit_slot_changed_indications(int fd, int slot_changed, int dc_changed, int rssi_changed) {
+	if (fd < 0) return;
+	uint8_t ind[512];
+	uint32_t cur;
+
+	if (slot_changed) {
+		/* MS_CID_DEVICE_SLOT_MAPPINGS (EXT cid=7) */
+		memset(ind, 0, sizeof(ind));
 		put32(ind + 0, 1);
+		put32(ind + 4, 12);
+		put32(ind + 8, 4);
+		put32(ind + 12, g_active_slot);
+		send_indicate(fd, UUID_BASIC_CONNECT_EXT, MS_CID_DEVICE_SLOT_MAPPINGS, ind, 16);
+
+		/* MS_CID_SLOT_INFO_STATUS (EXT cid=8) for both slots */
+		for (uint32_t s = 0; s < 2; s++) {
+			memset(ind, 0, sizeof(ind));
+			put32(ind + 0, s);
+			put32(ind + 4, g_sims[s].loaded ? 5U : 1U);
+			send_indicate(fd, UUID_BASIC_CONNECT_EXT, MS_CID_SLOT_INFO_STATUS, ind, 8);
+		}
+
+		/* CID_SUBSCRIBER_READY (BC cid=2) */
+		memset(ind, 0, sizeof(ind));
+		cur = (g_ext_ver >= 0x0400) ? 40 : 28;
+		put32(ind + 0, g_sims[g_active_slot].loaded ? 1U : 0U);
 		put32(ind + 4, 0x06);
 		write_pair(ind, 8, &cur, g_sims[g_active_slot].imsi);
 		write_pair(ind, 16, &cur, g_sims[g_active_slot].iccid);
-		put32(ind + 32, g_active_slot);
-		put32(ind + 36, g_sims[g_active_slot].loaded ? 5U : 1U);
+		if (g_ext_ver >= 0x0400) {
+			put32(ind + 32, g_active_slot);
+			put32(ind + 36, g_sims[g_active_slot].loaded ? 5U : 1U);
+		}
 		send_indicate(fd, UUID_BASIC_CONNECT, CID_SUBSCRIBER_READY, ind, cur);
-	}
-	memset(ind, 0, sizeof(ind));
-	cur = (g_ext_ver >= 0x0200) ? 52 : 48;
-	put32(ind + 4, 3); /* Home */
-	put32(ind + 8, g_reg_mode);
-	put32(ind + 12, g_active_dc);
-	put32(ind + 16, 1);
-	write_pair(ind, 20, &cur, g_plmn);
-	write_pair(ind, 28, &cur, g_operator);
-	write_pair(ind, 36, &cur, "");
-	if (g_ext_ver >= 0x0200) put32(ind + 48, g_active_dc);
-	send_indicate(fd, UUID_BASIC_CONNECT, CID_REGISTER_STATE, ind, cur);
 
-	memset(ind, 0, sizeof(ind));
-	put32(ind + 4, 2); /* Attached */
-	put32(ind + 8, g_has_nr ? ((g_active_dc & DC_5G_SA) ? DC_5G_SA : DC_5G_NSA) : g_active_dc);
-	put32(ind + 12, (uint32_t)(g_ul_bps & 0xFFFFFFFFULL));
-	put32(ind + 16, (uint32_t)(g_ul_bps >> 32));
-	put32(ind + 20, (uint32_t)(g_dl_bps & 0xFFFFFFFFULL));
-	put32(ind + 24, (uint32_t)(g_dl_bps >> 32));
-	if (g_ext_ver >= 0x0300) {
-		put32(ind + 28, g_has_nr ? 1U : 0U);
-		put32(ind + 32, g_has_nr ? ((g_active_dc & DC_5G_SA) ? 0x00000002U : 0x00000001U) : 0U);
-		send_indicate(fd, UUID_BASIC_CONNECT, CID_PACKET_SERVICE, ind, 48);
-	} else {
-		send_indicate(fd, UUID_BASIC_CONNECT, CID_PACKET_SERVICE, ind, 28);
+		/* CID_HOME_PROVIDER (BC cid=6) — updates Windows SIM / carrier display name! */
+		memset(ind, 0, sizeof(ind));
+		cur = build_provider_struct(ind, g_plmn, 1U, g_operator, g_rssi);
+		send_indicate(fd, UUID_BASIC_CONNECT, CID_HOME_PROVIDER, ind, cur);
+	}
+
+	if (slot_changed || dc_changed) {
+		/* CID_REGISTER_STATE (BC cid=9) */
+		memset(ind, 0, sizeof(ind));
+		cur = (g_ext_ver >= 0x0200) ? 52 : 48;
+		put32(ind + 0, 0);
+		put32(ind + 4, 3); /* Home */
+		put32(ind + 8, g_reg_mode);
+		put32(ind + 12, g_active_dc);
+		put32(ind + 16, 1);
+		write_pair(ind, 20, &cur, g_plmn);
+		write_pair(ind, 28, &cur, g_operator);
+		write_pair(ind, 36, &cur, "");
+		if (g_ext_ver >= 0x0200) put32(ind + 48, g_active_dc);
+		send_indicate(fd, UUID_BASIC_CONNECT, CID_REGISTER_STATE, ind, cur);
+
+		/* CID_PACKET_SERVICE (BC cid=10) */
+		memset(ind, 0, sizeof(ind));
+		put32(ind + 0, 0);
+		put32(ind + 4, 2); /* Attached */
+		put32(ind + 8, g_has_nr ? ((g_active_dc & DC_5G_SA) ? DC_5G_SA : DC_5G_NSA) : g_active_dc);
+		put32(ind + 12, (uint32_t)(g_ul_bps & 0xFFFFFFFFULL));
+		put32(ind + 16, (uint32_t)(g_ul_bps >> 32));
+		put32(ind + 20, (uint32_t)(g_dl_bps & 0xFFFFFFFFULL));
+		put32(ind + 24, (uint32_t)(g_dl_bps >> 32));
+		if (g_ext_ver >= 0x0300) {
+			put32(ind + 28, g_has_nr ? 1U : 0U);
+			put32(ind + 32, g_has_nr ? ((g_active_dc & DC_5G_SA) ? 0x00000002U : 0x00000001U) : 0U);
+			send_indicate(fd, UUID_BASIC_CONNECT, CID_PACKET_SERVICE, ind, 48);
+		} else if (g_ext_ver >= 0x0200) {
+			put32(ind + 28, g_has_nr ? 1U : 0U);
+			send_indicate(fd, UUID_BASIC_CONNECT, CID_PACKET_SERVICE, ind, 32);
+		} else {
+			send_indicate(fd, UUID_BASIC_CONNECT, CID_PACKET_SERVICE, ind, 28);
+		}
+	}
+
+	if (slot_changed || dc_changed || rssi_changed) {
+		/* CID_SIGNAL_STATE (BC cid=11) */
+		memset(ind, 0, sizeof(ind));
+		if (g_ext_ver >= 0x0200) {
+			uint32_t is_sa = (g_has_nr && (g_active_dc & DC_5G_SA)) ? 1U : 0U;
+			uint32_t off = 28;
+			uint32_t count = is_sa ? 1U : (g_has_nr ? 2U : 1U);
+			uint32_t rsrp_sz = 4 + count * 20;
+			put32(ind + 0, g_rssi);
+			put32(ind + 4, 99);
+			put32(ind + 8, 5);
+			put32(ind + 12, 2);
+			put32(ind + 16, 99);
+			put32(ind + 20, off);
+			put32(ind + 24, rsrp_sz);
+			put32(ind + off, count);
+			uint32_t e = off + 4;
+			if (is_sa) {
+				put32(ind + e + 0, g_nr_rsrp_code);
+				put32(ind + e + 4, g_nr_snr_code);
+				put32(ind + e + 16, DC_5G_SA);
+			} else {
+				put32(ind + e + 0, g_lte_rsrp_code);
+				put32(ind + e + 4, g_lte_snr_code);
+				put32(ind + e + 16, DC_LTE);
+				if (g_has_nr) {
+					e += 20;
+					put32(ind + e + 0, g_nr_rsrp_code);
+					put32(ind + e + 4, g_nr_snr_code);
+					put32(ind + e + 16, DC_5G_NSA);
+				}
+			}
+			send_indicate(fd, UUID_BASIC_CONNECT, CID_SIGNAL_STATE, ind, off + rsrp_sz);
+		} else {
+			put32(ind + 0, g_rssi);
+			put32(ind + 4, 99);
+			put32(ind + 8, 5);
+			put32(ind + 12, 2);
+			put32(ind + 16, 99);
+			send_indicate(fd, UUID_BASIC_CONNECT, CID_SIGNAL_STATE, ind, 20);
+		}
 	}
 }
 
 static int trigger_data_sim_switch(int fd, uint32_t target_slot) {
 	if (target_slot > 1 || !g_sims[target_slot].loaded) return -1;
-	char cmd[256];
+	char cmd[256], tmp[128];
 	snprintf(cmd, sizeof(cmd),
 		"sh /data/adb/modules/galaxy_suite_companion/system/bin/gnm_usb_mbim_ctl.sh switch-sim %u >/dev/null 2>&1 &",
 		target_slot);
 	int rc = system(cmd);
 	(void)rc;
 	g_active_slot = target_slot;
+	g_switch_grace_until = time(NULL) + 7;
+	refresh_dual_sim_info();
 	strncpy(g_operator, g_sims[target_slot].op, sizeof(g_operator) - 1);
 	strncpy(g_plmn, g_sims[target_slot].plmn, sizeof(g_plmn) - 1);
+
+	/* Immediately update data class for target slot so Windows updates name + LTE/5G right away */
+	snprintf(cmd, sizeof(cmd), "getprop gsm.network.type 2>/dev/null | cut -d, -f%u", target_slot + 1);
+	read_cmd_line(cmd, tmp, sizeof(tmp));
+	if (strstr(tmp, "NR_SA")) { g_has_nr = 1; g_active_dc = (g_ext_ver >= 0x0200) ? DC_5G_SA : (DC_LTE | DC_CUSTOM); }
+	else if (strstr(tmp, "NR")) { g_has_nr = 1; g_active_dc = (g_ext_ver >= 0x0200) ? (DC_LTE | DC_5G_NSA) : (DC_LTE | DC_CUSTOM); }
+	else if (strstr(tmp, "LTE")) { g_has_nr = 0; g_active_dc = DC_LTE; }
+
 	g_last_refresh = 0;
-	fprintf(stderr, "gnm_mbimd: SIM switch requested -> slot=%u (%s / %s)\n",
-		target_slot, g_operator, g_plmn);
-	if (fd >= 0) emit_slot_changed_indications(fd);
+	fprintf(stderr, "gnm_mbimd: SIM switch requested -> slot=%u (%s / %s dc=0x%x nr=%u)\n",
+		target_slot, g_operator, g_plmn, g_active_dc, g_has_nr);
+	if (fd >= 0) emit_slot_changed_indications(fd, 1, 1, 1);
 	return 0;
 }
 
 static void on_sig(int s) { (void)s; g_stop = 1; }
+static void on_usr1(int s) { (void)s; g_refresh_now = 1; }
 
 static void put16(uint8_t *p, uint16_t v) { p[0] = v & 0xff; p[1] = (v >> 8) & 0xff; }
 static uint16_t get16(const uint8_t *p) { return (uint16_t)p[0] | ((uint16_t)p[1] << 8); }
@@ -389,13 +484,18 @@ static uint32_t encode_snr(int db) {
 	return (uint32_t)v;
 }
 
-static void refresh_live_state(void) {
+static void refresh_live_state_ex(int fd, int force, int emit_ind) {
 	time_t now = time(NULL);
-	if (g_last_refresh != 0 && (now - g_last_refresh) < (g_has_nr ? 5 : 2)) return;
+	if (!force && g_last_refresh != 0 && (now - g_last_refresh) < 2) return;
 	g_last_refresh = now;
 
+	uint32_t prev_slot = g_active_slot;
+	char prev_op[64], prev_plmn[16];
+	strncpy(prev_op, g_operator, sizeof(prev_op) - 1); prev_op[sizeof(prev_op) - 1] = '\0';
+	strncpy(prev_plmn, g_plmn, sizeof(prev_plmn) - 1); prev_plmn[sizeof(prev_plmn) - 1] = '\0';
 	uint32_t prev_dc = g_active_dc;
 	uint32_t prev_nr = g_has_nr;
+	uint32_t prev_rssi = g_rssi;
 	uint64_t prev_dl = g_dl_bps;
 
 	char tmp[512];
@@ -431,13 +531,19 @@ static void refresh_live_state(void) {
 			if (kbps > 500 && kbps < 5000000ULL) g_ul_bps = kbps * 1000ULL;
 		}
 	}
-	if (active_sub > 0) {
-		char scmd[160];
-		snprintf(scmd, sizeof(scmd), "dumpsys isub 2>/dev/null | grep -m1 '{id=%d ' | grep -oE 'simSlotIndex=[0-9]+'", active_sub);
-		read_cmd_line(scmd, tmp, sizeof(tmp));
-		if (strncmp(tmp, "simSlotIndex=", 13) == 0) {
-			int sl = atoi(tmp + 13);
-			if (sl == 0 || sl == 1) g_active_slot = (uint32_t)sl;
+	if (now >= g_switch_grace_until) {
+		if (active_sub > 0) {
+			char scmd[160];
+			snprintf(scmd, sizeof(scmd), "dumpsys isub 2>/dev/null | grep -m1 '{id=%d ' | grep -oE 'simSlotIndex=[0-9]+'", active_sub);
+			read_cmd_line(scmd, tmp, sizeof(tmp));
+			if (strncmp(tmp, "simSlotIndex=", 13) == 0) {
+				int sl = atoi(tmp + 13);
+				if (sl == 0 || sl == 1) g_active_slot = (uint32_t)sl;
+			}
+		} else {
+			/* Fallback during handover: follow Android's default data slot directly */
+			read_cmd_line("settings get global multi_sim_data_call_slot 2>/dev/null", tmp, sizeof(tmp));
+			if (tmp[0] == '0' || tmp[0] == '1') g_active_slot = (uint32_t)(tmp[0] - '0');
 		}
 	}
 	(void)active_if;
@@ -447,20 +553,26 @@ static void refresh_live_state(void) {
 	if (g_sims[g_active_slot].plmn[0])
 		strncpy(g_plmn, g_sims[g_active_slot].plmn, sizeof(g_plmn) - 1);
 
-	/* Detect NR 5G SA vs NSA cleanly (Jio True5G reports MOBILE[NR] & NR_SA) */
+	/* Detect NR 5G SA vs NSA cleanly for the ACTIVE slot (never let stale connectivity hold old RAT!) */
 	int is_nr_data = 0;
 	int is_nr_sa = 0;
-	read_cmd_line("dumpsys connectivity 2>/dev/null | grep 'NetworkAgentInfo{' | grep 'Transports: CELLULAR' | grep 'INTERNET' | grep 'CONNECTED' | head -n 1 | grep -oE 'MOBILE\\[[^]]+\\]'", tmp, sizeof(tmp));
-	if (strstr(tmp, "NR")) is_nr_data = 1;
+	if (now >= g_switch_grace_until) {
+		read_cmd_line("dumpsys connectivity 2>/dev/null | grep 'NetworkAgentInfo{' | grep 'Transports: CELLULAR' | grep 'INTERNET' | grep 'CONNECTED' | head -n 1 | grep -oE 'MOBILE\\[[^]]+\\]'", tmp, sizeof(tmp));
+		if (strstr(tmp, "NR")) is_nr_data = 1;
+	}
 
 	char ncmd[320];
 	snprintf(ncmd, sizeof(ncmd), "getprop gsm.network.type 2>/dev/null | cut -d, -f%u", g_active_slot + 1);
 	read_cmd_line(ncmd, tmp, sizeof(tmp));
 	if (!tmp[0]) read_cmd_line("getprop gsm.network.type 2>/dev/null | cut -d, -f1", tmp, sizeof(tmp));
 	if (strstr(tmp, "NR_SA")) is_nr_sa = 1;
-	if (is_nr_data || strstr(tmp, "NR")) {
+	if (strstr(tmp, "NR")) {
 		g_has_nr = 1;
 		g_active_dc = (g_ext_ver >= 0x0200) ? ((is_nr_sa || is_nr_data) ? DC_5G_SA : (DC_LTE | DC_5G_NSA)) : (DC_LTE | DC_CUSTOM);
+	}
+	else if (is_nr_data) {
+		g_has_nr = 1;
+		g_active_dc = (g_ext_ver >= 0x0200) ? DC_5G_SA : (DC_LTE | DC_CUSTOM);
 	}
 	else if (strstr(tmp, "LTE")) { g_has_nr = 0; g_active_dc = DC_LTE; }
 	else if (strstr(tmp, "HSPAP") || strstr(tmp, "HSPA")) { g_has_nr = 0; g_active_dc = DC_HSDPA | DC_HSUPA; }
@@ -521,11 +633,21 @@ static void refresh_live_state(void) {
 		if (g_dl_bps < 480000000ULL) g_dl_bps = 480000000ULL;
 		if (g_ul_bps < 480000000ULL) g_ul_bps = 480000000ULL;
 	}
-	if (prev_dc != g_active_dc || prev_nr != g_has_nr || prev_dl != g_dl_bps) {
-		fprintf(stderr, "gnm_mbimd: radio slot=%u dc=0x%x nr=%u mtu=%u v6=%u rssi=%u ul=%llu dl=%llu bps\n",
-			g_active_slot, g_active_dc, g_has_nr, g_mtu, g_has_ipv6, g_rssi,
-			(unsigned long long)g_ul_bps, (unsigned long long)g_dl_bps);
+	int slot_chg = (prev_slot != g_active_slot || strcmp(prev_op, g_operator) != 0 || strcmp(prev_plmn, g_plmn) != 0);
+	int dc_chg = (prev_dc != g_active_dc || prev_nr != g_has_nr || prev_dl != g_dl_bps);
+	int rssi_chg = (abs((int)g_rssi - (int)prev_rssi) >= 2);
+	if (slot_chg || dc_chg) {
+		fprintf(stderr, "gnm_mbimd: radio slot=%u op='%s' plmn=%s dc=0x%x nr=%u mtu=%u v6=%u rssi=%u ul=%llu dl=%llu bps (slot_chg=%d dc_chg=%d)\n",
+			g_active_slot, g_operator, g_plmn, g_active_dc, g_has_nr, g_mtu, g_has_ipv6, g_rssi,
+			(unsigned long long)g_ul_bps, (unsigned long long)g_dl_bps, slot_chg, dc_chg);
 	}
+	if (emit_ind && fd >= 0 && (slot_chg || dc_chg || rssi_chg || force)) {
+		emit_slot_changed_indications(fd, slot_chg || force, dc_chg || force, rssi_chg || force);
+	}
+}
+
+static void refresh_live_state(void) {
+	refresh_live_state_ex(-1, 0, 0);
 }
 
 static void send_msg(int fd, const uint8_t *buf, uint32_t len) {
@@ -716,14 +838,14 @@ static void handle_basic_connect_ext(int fd, uint32_t tid, uint32_t cid,
 	}
 	case MS_CID_DEVICE_SLOT_MAPPINGS: {
 		/* MBIM_MS_DEVICE_SLOT_MAPPING_INFO: MapCount(4) + OL_PAIR(8) + SlotIndex(4) = 16 */
-		if (cmd_type == 1 && in_len >= 16) {
+		if (cmd_type == 1 && in_len >= 12) {
 			uint32_t mcnt = get32(in + 0);
 			uint32_t moff = get32(in + 4);
-			if (mcnt >= 1 && moff + 4 <= in_len) {
-				uint32_t req_slot = get32(in + moff);
-				if (req_slot <= 1 && req_slot != g_active_slot)
-					trigger_data_sim_switch(fd, req_slot);
-			}
+			uint32_t req_slot = (mcnt >= 1 && moff + 4 <= in_len) ? get32(in + moff) : 0xFFFFFFFFU;
+			fprintf(stderr, "gnm_mbimd: SLOT_MAP SET mcnt=%u moff=%u req_slot=%u cur_slot=%u in_len=%u\n",
+				mcnt, moff, req_slot, g_active_slot, in_len);
+			if (req_slot <= 1 && req_slot != g_active_slot)
+				trigger_data_sim_switch(fd, req_slot);
 		}
 		put32(info + 0, 1);
 		put32(info + 4, 12);
@@ -2082,6 +2204,7 @@ int main(int argc, char **argv) {
 
 	signal(SIGINT, on_sig);
 	signal(SIGTERM, on_sig);
+	signal(SIGUSR1, on_usr1);
 
 	int fd = open(MBIM_DEV, O_RDWR);
 	if (fd < 0) {
@@ -2096,15 +2219,33 @@ int main(int argc, char **argv) {
 	uint8_t buf[MBIM_MAX_MSG];
 	char us[40];
 	time_t last_sms_check = 0;
+	time_t last_radio_check = 0;
 	while (!g_stop) {
 		struct pollfd pfd = { .fd = fd, .events = POLLIN };
 		int pr = poll(&pfd, 1, 500);
 		if (pr < 0) {
-			if (errno == EINTR) continue;
+			if (errno == EINTR) {
+				if (g_refresh_now) {
+					g_refresh_now = 0;
+					fprintf(stderr, "gnm_mbimd: SIGUSR1 live refresh + indicate\n");
+					refresh_live_state_ex(fd, 1, 1);
+				}
+				continue;
+			}
 			break;
 		}
 		{
 			time_t now = time(NULL);
+			if (g_refresh_now) {
+				g_refresh_now = 0;
+				fprintf(stderr, "gnm_mbimd: SIGUSR1 live refresh + indicate\n");
+				refresh_live_state_ex(fd, 1, 1);
+				last_radio_check = now;
+			} else if (now - last_radio_check >= 2) {
+				/* Live poll keeps Windows SIM name + LTE/5G state synced even while connected! */
+				last_radio_check = now;
+				refresh_live_state_ex(fd, 0, 1);
+			}
 			if (g_connected && now != last_sms_check) {
 				last_sms_check = now;
 				poll_and_push_new_sms(fd);

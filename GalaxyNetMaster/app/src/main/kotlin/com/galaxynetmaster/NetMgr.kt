@@ -569,21 +569,44 @@ object NetMgr {
         val vt = if (enable) "0" else "1" // Samsung One UI: 0 = VoLTE ON, 1 = CS voice (VoLTE OFF)
         val flag = if (enable) "1" else "0"
         val imsCmd = if (enable) "enable" else "disable"
-        val linkAct = if (enable) "up" else "down"
         val settingKey = if (slotIndex == 1) "voicecall_type2" else "voicecall_type"
+        val videoKey = if (slotIndex == 1) "videocall_type2" else "videocall_type"
         val otherKey = if (slotIndex == 1) "voicecall_type" else "voicecall_type2"
+        val mmtelProp = if (slotIndex == 1) "persist.sys.ims.supportmmtel2" else "persist.sys.ims.supportmmtel1"
         val fallbackIms = if (slotIndex == 1) "rmnet5" else "rmnet1"
         val res = RootShell.run(
             """
-            # Dynamically resolve this slot's live IMS interface (fallback rmnet1/rmnet5)
+            STATE_DIR=/data/adb/galaxy_suite_companion
+            OFF_FILE="${'$'}STATE_DIR/volte_off_slots"
+            CACHE_IF="${'$'}STATE_DIR/ims_iface_slot$slotIndex"
+            mkdir -p "${'$'}STATE_DIR" 2>/dev/null || true
+            # Dynamically resolve this slot's live IMS interface (fallback cached or rmnet1/rmnet5)
             sid=${'$'}(dumpsys isub 2>/dev/null | grep '{id=' | grep 'simSlotIndex=$slotIndex' | head -n 1 | sed -n 's/.*{id=\([0-9]*\).*/\1/p')
             iif=""
             if [ -n "${'$'}sid" ]; then
               iif=${'$'}(dumpsys connectivity 2>/dev/null | grep 'NetworkAgentInfo{' | grep 'Transports: CELLULAR' | grep 'IMS' | grep "mSubId = ${'$'}sid]" | sed -n 's/.*InterfaceName: \([^ ]*\).*/\1/p' | head -n 1)
             fi
+            [ -z "${'$'}iif" ] && [ -r "${'$'}CACHE_IF" ] && iif=${'$'}(cat "${'$'}CACHE_IF" 2>/dev/null | tr -d ' \r\n')
             [ -z "${'$'}iif" ] && iif="$fallbackIms"
+            printf '%s\n' "${'$'}iif" > "${'$'}CACHE_IF" 2>/dev/null || true
+
             settings put system $settingKey $vt 2>/dev/null || true
+            settings put system $videoKey $vt 2>/dev/null || true
+            resetprop $mmtelProp "$flag" 2>/dev/null || setprop $mmtelProp "$flag" 2>/dev/null || true
             cmd phone ims $imsCmd -s $slotIndex 2>/dev/null || true
+
+            # Persist disabled slots so service.sh guardian keeps SIM 2 (e.g. Jio IMS rmnet5) permanently off
+            tmp_off="${'$'}OFF_FILE.tmp"
+            : > "${'$'}tmp_off"
+            if [ -f "${'$'}OFF_FILE" ]; then
+              grep -vx '$slotIndex' "${'$'}OFF_FILE" >> "${'$'}tmp_off" 2>/dev/null || true
+            fi
+            if [ "$vt" = "1" ]; then
+              echo "$slotIndex" >> "${'$'}tmp_off"
+            fi
+            sort -u "${'$'}tmp_off" > "${'$'}OFF_FILE" 2>/dev/null || true
+            rm -f "${'$'}tmp_off" 2>/dev/null || true
+
             other_vt=${'$'}(settings get system $otherKey 2>/dev/null | tr -dc '0-9')
             any_on=0
             [ "$vt" = "0" ] && any_on=1
@@ -594,7 +617,12 @@ object NetMgr {
               settings put system prefered_ims_call $flag 2>/dev/null || true
             fi
             if [ -d "/sys/class/net/${'$'}iif" ]; then
-              /system/bin/ip link set dev "${'$'}iif" $linkAct 2>/dev/null || true
+              if [ "$vt" = "1" ]; then
+                /system/bin/ip -6 addr flush dev "${'$'}iif" scope global 2>/dev/null || true
+                /system/bin/ip link set dev "${'$'}iif" down 2>/dev/null || true
+              else
+                /system/bin/ip link set dev "${'$'}iif" up 2>/dev/null || true
+              fi
             fi
             echo "OK|${'$'}iif"
             """.trimIndent(),
@@ -605,7 +633,7 @@ object NetMgr {
             val iface = okLine.removePrefix("OK|").ifBlank { fallbackIms }
             val simLabel = "SIM ${slotIndex + 1}"
             if (enable) "$simLabel VoLTE / IMS ($iface) enabled. Toggle Airplane Mode once if IMS takes a few seconds to register."
-            else "$simLabel VoLTE / IMS ($iface) disabled independently (other SIM untouched). Toggle Airplane Mode once if the carrier re-brings $iface up."
+            else "$simLabel VoLTE / IMS ($iface) disabled persistently (mmtel=0 + guardian keeps $iface down; other SIM untouched)."
         } else {
             "Failed to update SIM ${slotIndex + 1} VoLTE: ${res.stderr.ifBlank { res.output }}"
         }
