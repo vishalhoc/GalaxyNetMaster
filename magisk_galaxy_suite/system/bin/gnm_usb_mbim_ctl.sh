@@ -331,6 +331,65 @@ cmd_set_fastpath() {
     echo "OK|MBIM dpmaif/ccmni fast-path set to $val (live)."
 }
 
+tune_active_cellular_aqm() {
+    # Sync dynamic dual-SIM fast-path ccmni index (0=rmnet0/SIM1, 4=rmnet4/SIM2)
+    # and apply low-latency media-streaming fq_codel to ANY active internet rmnet*!
+    up_in="$1"
+    base="${up_in#v4-}"
+    case "$base" in
+        rmnet[0-9]*)
+            idx="${base#rmnet}"
+            if [ -w /sys/module/eccmni/parameters/fastpath_ccmni_idx ]; then
+                cur_idx=$(cat /sys/module/eccmni/parameters/fastpath_ccmni_idx 2>/dev/null | tr -dc '0-9-')
+                [ "$cur_idx" != "$idx" ] && echo "$idx" > /sys/module/eccmni/parameters/fastpath_ccmni_idx 2>/dev/null || true
+            fi
+            printf '%s\n' "$idx" > "$STATE_DIR/fastpath_ccmni_idx" 2>/dev/null || true
+            ;;
+    esac
+    if [ -n "$base" ] && [ -d "/sys/class/net/$base" ]; then
+        "$IP_BIN" link set dev "$base" txqueuelen 2000 2>/dev/null || true
+        if [ -x "$TC_BIN" ]; then
+            mtu_val=$(cat "/sys/class/net/$base/mtu" 2>/dev/null | tr -dc '0-9')
+            [ -z "$mtu_val" ] && mtu_val=1400
+            q_bytes="$mtu_val"
+            [ "$q_bytes" -gt 1400 ] && q_bytes=1400
+            # Slim bloated Jio rmnet4 (10240p/5ms/100ms) -> low-latency streaming mq fq_codel
+            cur_q=$("$TC_BIN" qdisc show dev "$base" 2>/dev/null)
+            case "$cur_q" in
+                *"target 2ms"*"interval 25ms"*) ;;
+                *"qdisc mq "*)
+                    "$TC_BIN" qdisc replace dev "$base" parent :1 fq_codel limit 1024 flows 1024 target 3ms interval 40ms quantum "$q_bytes" 2>/dev/null || true
+                    "$TC_BIN" qdisc replace dev "$base" parent :2 fq_codel limit 1024 flows 1024 target 2ms interval 25ms quantum "$q_bytes" ecn 2>/dev/null || true
+                    ;;
+                *)
+                    "$TC_BIN" qdisc replace dev "$base" root fq_codel limit 1024 flows 1024 target 2ms interval 25ms quantum "$q_bytes" ecn 2>/dev/null || true
+                    ;;
+            esac
+        fi
+    fi
+}
+
+cmd_switch_sim() {
+    slot=$(printf '%s' "$1" | tr -dc '0-9')
+    case "$slot" in
+        0|1) ;;
+        *) echo "ERROR|Usage: switch-sim <0|1>"; exit 1 ;;
+    esac
+    subid=$(dumpsys isub 2>/dev/null | grep '{id=' | grep "simSlotIndex=$slot" | head -n 1 | sed -n 's/.*{id=\([0-9]*\).*/\1/p')
+    if [ -z "$subid" ]; then
+        echo "ERROR|No active subscription found for SIM slot $slot."
+        exit 2
+    fi
+    settings put global multi_sim_data_call "$subid" 2>/dev/null || true
+    am broadcast -a android.intent.action.ACTION_DEFAULT_DATA_SUBSCRIPTION_CHANGED --ei subscription "$subid" >/dev/null 2>&1 || true
+    log_mbim "Switched default data SIM -> slot=$slot subId=$subid"
+    sleep 2
+    if [ "$(get_active_f1)" = "mbim.gs0" ] && [ -d /sys/class/net/mbim0 ]; then
+        setup_mbim_net >/dev/null 2>&1 || true
+    fi
+    echo "OK|Switched data SIM to slot $slot (subId=$subid)."
+}
+
 cmd_reset_sms_sync() {
     rm -f "$MBIM_LAST_SMS_FILE"
     echo "OK|MBIM SMS high-water mark cleared; re-initializes on next SMS check."
@@ -363,11 +422,11 @@ resolve_active_cellular() {
     dns6=""
 
     if [ -n "$line" ]; then
-        up_base=$(printf '%s' "$line" | sed -n 's/.*InterfaceName: \([^ ]*\).*/\1/p')
-        mtu=$(printf '%s' "$line" | sed -n 's/.*MTU: \([0-9]*\).*/\1/p')
-        subid=$(printf '%s' "$line" | sed -n 's/.*mSubId = \([0-9]*\).*/\1/p')
+        up_base=$(printf '%s' "$line" | grep -oE 'InterfaceName: [^ ]+' | head -n 1 | cut -d' ' -f2)
+        mtu=$(printf '%s' "$line" | grep -oE 'MTU: [0-9]+' | head -n 1 | cut -d' ' -f2)
+        subid=$(printf '%s' "$line" | grep -oE 'mSubId = [0-9]+' | head -n 1 | awk '{print $3}')
         apn=$(printf '%s' "$line" | sed -n 's/.*extra: \([^}]*\)}.*/\1/p' | sed 's/ *$//')
-        dns_blk=$(printf '%s' "$line" | sed -n 's/.*DnsAddresses: \[\([^]]*\)\].*/\1/p')
+        dns_blk=$(printf '%s' "$line" | grep -oE 'DnsAddresses: \[[^]]*\]' | tr '\n' ' ')
         v4_dns=$(printf '%s' "$dns_blk" | grep -oE '[0-9]{1,3}(\.[0-9]{1,3}){3}' | awk '!seen[$0]++' | head -n 2)
         dns1=$(printf '%s\n' "$v4_dns" | sed -n '1p')
         dns2=$(printf '%s\n' "$v4_dns" | sed -n '2p')
@@ -413,10 +472,15 @@ resolve_active_cellular() {
         [ -n "$s_idx" ] && slot="$s_idx"
     fi
 
-    # Clamp MTU cleanly (respect CLAT/Jio MTU 1400/1280..1500)
+    # Clamp MTU cleanly: respect CLAT v4-rmnet* (1372) when active, else rmnet* (1400..1500)
     case "$mtu" in ''|*[!0-9]*) mtu="" ;; esac
-    if [ -z "$mtu" ] && [ -n "$up4" ]; then
-        mtu=$(cat "/sys/class/net/$up4/mtu" 2>/dev/null | tr -dc '0-9')
+    [ "$mtu" = "0" ] && mtu=""
+    if [ -n "$up4" ]; then
+        up4_mtu=$(cat "/sys/class/net/$up4/mtu" 2>/dev/null | tr -dc '0-9')
+        case "$up4_mtu" in ''|*[!0-9]*) ;; *)
+            if [ -z "$mtu" ] || [ "$up4_mtu" -lt "$mtu" ]; then mtu="$up4_mtu"; fi
+            ;;
+        esac
     fi
     if [ -z "$mtu" ] && [ -n "$up6" ]; then
         mtu=$(cat "/sys/class/net/$up6/mtu" 2>/dev/null | tr -dc '0-9')
@@ -670,6 +734,7 @@ setup_mbim_net() {
     "$MBIMD_BIN" "$MBIM_CLIENT" "$MBIM_GW" "$dns1" "$dns2" "$op" "$plmn" "$apn" "$bb" "$ext_ver" >> "$LOG_FILE" 2>&1 </dev/null &
     echo "$!" > "$MBIM_PID"
     primary_up="${up4:-$up6}"
+    [ -n "$primary_up" ] && tune_active_cellular_aqm "$primary_up"
     printf '%s\n' "$primary_up" > "$MBIM_UP_FILE"
     printf '%s|%s|%s|%s|%s|%s|%s|%s\n' "$up4" "$up6" "$up_mtu" "$slot" "$apn" "$plmn" "$dns1" "$dns2" > "$MBIM_SIG_FILE"
     sleep 0.4
@@ -881,6 +946,7 @@ cmd_reconcile() {
         log_mbim "Reconciling MBIM (ip=$cur_ip sig='$old_sig'->'$new_sig' daemon=$d_alive)"
         setup_mbim_net >/dev/null 2>&1 || true
     else
+        [ -n "$up4" ] && tune_active_cellular_aqm "$up4" || { [ -n "$up6" ] && tune_active_cellular_aqm "$up6"; }
         ensure_mbim_rules "$up4" "$up6"
     fi
 }
@@ -975,7 +1041,8 @@ case "${1:-status}" in
     set-max-ntb) shift; cmd_set_max_ntb "$@" ;;
     set-raw-mode) shift; cmd_set_raw_mode "$@" ;;
     set-fastpath) shift; cmd_set_fastpath "$@" ;;
+    switch-sim) shift; cmd_switch_sim "$@" ;;
     reset-sms-sync) cmd_reset_sms_sync ;;
     status) cmd_status ;;
-    *) echo "Usage: $0 {status|enable|disable|stop|cleanup|reconcile|set-ext-ver|set-agg-us|set-max-ntb|set-raw-mode|set-fastpath|reset-sms-sync}"; exit 1 ;;
+    *) echo "Usage: $0 {status|enable|disable|stop|cleanup|reconcile|set-ext-ver|set-agg-us|set-max-ntb|set-raw-mode|set-fastpath|switch-sim|reset-sms-sync}"; exit 1 ;;
 esac

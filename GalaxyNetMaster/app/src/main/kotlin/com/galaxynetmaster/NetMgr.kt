@@ -462,69 +462,154 @@ object NetMgr {
         RootShell.run("cat /proc/net/dev 2>/dev/null | grep -E 'rmnet|eth|swlan|wlan|rndis'").stdout
     }
 
+    data class VolteSlotStatus(
+        val slotIndex: Int,
+        val subId: Int = -1,
+        val carrierName: String = "",
+        val dataIface: String = "",
+        val imsIface: String = "",
+        val imsUp: Boolean = false,
+        val imsIp6: String = "",
+        val enabled: Boolean = true,
+        val voicecallType: Int = 0,
+        val isDefaultData: Boolean = false
+    )
+
     data class VolteStatus(
         val enabled: Boolean = true,
         val rmnet1Up: Boolean = false,
         val rmnet1Ip6: String = "",
-        val voicecallType: Int = 0
+        val voicecallType: Int = 0,
+        val slots: List<VolteSlotStatus> = emptyList()
     )
 
     suspend fun getVolteStatus(): VolteStatus = withContext(Dispatchers.IO) {
         val raw = RootShell.run(
             """
-            vt=${'$'}(settings get system voicecall_type 2>/dev/null | tr -dc '0-9')
-            mtk=${'$'}(getprop persist.vendor.mtk.volte.enable 2>/dev/null | tr -dc '0-9')
-            dbg=${'$'}(getprop persist.dbg.ims_volte_enable 2>/dev/null | tr -dc '0-9')
-            up=0
-            /system/bin/ip link show dev rmnet1 2>/dev/null | grep -q '<[^>]*UP' && up=1
-            ip6=${'$'}(/system/bin/ip -6 addr show dev rmnet1 scope global 2>/dev/null | awk '/inet6 /{print ${'$'}2}' | head -n 1)
-            echo "vt=${'$'}{vt:-0}|mtk=${'$'}{mtk:-1}|dbg=${'$'}{dbg:-1}|up=${'$'}up|ip6=${'$'}ip6"
+            vt1=${'$'}(settings get system voicecall_type 2>/dev/null | tr -dc '0-9')
+            vt2=${'$'}(settings get system voicecall_type2 2>/dev/null | tr -dc '0-9')
+            ddsub=${'$'}(dumpsys isub 2>/dev/null | sed -n 's/.*defaultDataSubId=\([0-9-]*\).*/\1/p' | head -n 1)
+            [ -z "${'$'}ddsub" ] && ddsub=${'$'}(settings get global multi_sim_data_call 2>/dev/null | tr -dc '0-9')
+            cnames=${'$'}(getprop gsm.sim.operator.alpha 2>/dev/null)
+            # Parse subId -> slotIndex map from isub
+            sub0=${'$'}(dumpsys isub 2>/dev/null | grep '{id=' | grep 'simSlotIndex=0' | head -n 1 | sed -n 's/.*{id=\([0-9]*\).*/\1/p')
+            sub1=${'$'}(dumpsys isub 2>/dev/null | grep '{id=' | grep 'simSlotIndex=1' | head -n 1 | sed -n 's/.*{id=\([0-9]*\).*/\1/p')
+            # Dynamically find IMS and INTERNET rmnet* interface for each subId from connectivity dump
+            conn=${'$'}(dumpsys connectivity 2>/dev/null | grep 'NetworkAgentInfo{' | grep 'Transports: CELLULAR' | grep 'CONNECTED')
+            ims_for() {
+              sid="${'$'}1"; def="${'$'}2"
+              if [ -n "${'$'}sid" ]; then
+                hit=${'$'}(printf '%s\n' "${'$'}conn" | grep "mSubId = ${'$'}sid]" | grep 'IMS' | sed -n 's/.*InterfaceName: \([^ ]*\).*/\1/p' | head -n 1)
+                [ -n "${'$'}hit" ] && { echo "${'$'}hit"; return; }
+              fi
+              echo "${'$'}def"
+            }
+            data_for() {
+              sid="${'$'}1"; def="${'$'}2"
+              if [ -n "${'$'}sid" ]; then
+                hit=${'$'}(printf '%s\n' "${'$'}conn" | grep "mSubId = ${'$'}sid]" | grep 'INTERNET' | sed -n 's/.*InterfaceName: \([^ ]*\).*/\1/p' | head -n 1)
+                [ -n "${'$'}hit" ] && { echo "${'$'}hit"; return; }
+              fi
+              echo "${'$'}def"
+            }
+            ims0=${'$'}(ims_for "${'$'}sub0" "rmnet1")
+            ims1=${'$'}(ims_for "${'$'}sub1" "rmnet5")
+            dat0=${'$'}(data_for "${'$'}sub0" "rmnet0")
+            dat1=${'$'}(data_for "${'$'}sub1" "rmnet4")
+            for pair in "0:${'$'}sub0:${'$'}vt1:${'$'}dat0:${'$'}ims0" "1:${'$'}sub1:${'$'}vt2:${'$'}dat1:${'$'}ims1"; do
+              idx=${'$'}{pair%%:*}; rest=${'$'}{pair#*:}
+              sid=${'$'}{rest%%:*}; rest=${'$'}{rest#*:}
+              vt=${'$'}{rest%%:*}; rest=${'$'}{rest#*:}
+              dif=${'$'}{rest%%:*}; iif=${'$'}{rest#*:}
+              f=${'$'}((idx + 1))
+              cn=${'$'}(printf '%s' "${'$'}cnames" | cut -d, -f"${'$'}f" | sed 's/^ *//;s/ *$//')
+              [ -z "${'$'}cn" ] && cn="SIM ${'$'}f"
+              up=0
+              [ -d "/sys/class/net/${'$'}iif" ] && /system/bin/ip link show dev "${'$'}iif" 2>/dev/null | grep -q '<[^>]*UP' && up=1
+              ip6=""
+              [ -d "/sys/class/net/${'$'}iif" ] && ip6=${'$'}(/system/bin/ip -6 addr show dev "${'$'}iif" scope global 2>/dev/null | awk '/inet6 /{print ${'$'}2}' | head -n 1)
+              isdd=0
+              [ -n "${'$'}sid" ] && [ "${'$'}sid" = "${'$'}ddsub" ] && isdd=1
+              echo "SLOT|${'$'}idx|${'$'}{sid:--1}|${'$'}cn|${'$'}dif|${'$'}iif|${'$'}up|${'$'}ip6|${'$'}{vt:-0}|${'$'}isdd"
+            done
             """.trimIndent()
         ).stdout.trim()
-        val m = raw.split('|').mapNotNull {
-            val i = it.indexOf('=')
-            if (i <= 0) null else it.substring(0, i) to it.substring(i + 1)
-        }.toMap()
-        val vt = m["vt"]?.toIntOrNull() ?: 0
-        val up = m["up"] == "1"
-        val enabled = vt == 0 && (m["mtk"] != "0" || up)
+
+        val slots = raw.lines().filter { it.startsWith("SLOT|") }.mapNotNull { line ->
+            val p = line.split('|')
+            if (p.size < 10) null else {
+                val idx = p[1].toIntOrNull() ?: return@mapNotNull null
+                val vt = p[8].toIntOrNull() ?: 0
+                val up = p[6] == "1"
+                VolteSlotStatus(
+                    slotIndex = idx,
+                    subId = p[2].toIntOrNull() ?: -1,
+                    carrierName = p[3].ifBlank { "SIM ${idx + 1}" },
+                    dataIface = p[4],
+                    imsIface = p[5],
+                    imsUp = up,
+                    imsIp6 = p[7],
+                    enabled = vt == 0,
+                    voicecallType = vt,
+                    isDefaultData = p[9] == "1"
+                )
+            }
+        }
+        val s0 = slots.firstOrNull { it.slotIndex == 0 }
         VolteStatus(
-            enabled = enabled,
-            rmnet1Up = up,
-            rmnet1Ip6 = m["ip6"].orEmpty(),
-            voicecallType = vt
+            enabled = s0?.enabled ?: false,
+            rmnet1Up = s0?.imsUp ?: false,
+            rmnet1Ip6 = s0?.imsIp6.orEmpty(),
+            voicecallType = s0?.voicecallType ?: 1,
+            slots = slots
         )
     }
 
-    suspend fun setVolteEnabled(enable: Boolean): String = withContext(Dispatchers.IO) {
+    suspend fun setVolteSlotEnabled(slotIndex: Int, enable: Boolean): String = withContext(Dispatchers.IO) {
         val vt = if (enable) "0" else "1" // Samsung One UI: 0 = VoLTE ON, 1 = CS voice (VoLTE OFF)
         val flag = if (enable) "1" else "0"
-        val linkCmd = if (enable) {
-            "/system/bin/ip link set dev rmnet1 up 2>/dev/null || true"
-        } else {
-            "/system/bin/ip link set dev rmnet1 down 2>/dev/null || true"
-        }
+        val imsCmd = if (enable) "enable" else "disable"
+        val linkAct = if (enable) "up" else "down"
+        val settingKey = if (slotIndex == 1) "voicecall_type2" else "voicecall_type"
+        val otherKey = if (slotIndex == 1) "voicecall_type" else "voicecall_type2"
+        val fallbackIms = if (slotIndex == 1) "rmnet5" else "rmnet1"
         val res = RootShell.run(
             """
-            settings put system voicecall_type $vt 2>/dev/null || true
-            settings put system voicecall_type2 $vt 2>/dev/null || true
-            settings put system prefered_ims_call $flag 2>/dev/null || true
-            resetprop persist.dbg.ims_volte_enable $flag 2>/dev/null || setprop persist.dbg.ims_volte_enable $flag 2>/dev/null || true
-            resetprop persist.dbg.volte_avail_ovr $flag 2>/dev/null || setprop persist.dbg.volte_avail_ovr $flag 2>/dev/null || true
-            resetprop persist.vendor.mtk.volte.enable $flag 2>/dev/null || setprop persist.vendor.mtk.volte.enable $flag 2>/dev/null || true
-            resetprop persist.vendor.mtk.vilte.enable $flag 2>/dev/null || setprop persist.vendor.mtk.vilte.enable $flag 2>/dev/null || true
-            resetprop persist.vendor.radio.volte_enabled $flag 2>/dev/null || setprop persist.vendor.radio.volte_enabled $flag 2>/dev/null || true
-            resetprop persist.vendor.radio.vilte_enabled $flag 2>/dev/null || setprop persist.vendor.radio.vilte_enabled $flag 2>/dev/null || true
-            $linkCmd
-            echo "OK"
+            # Dynamically resolve this slot's live IMS interface (fallback rmnet1/rmnet5)
+            sid=${'$'}(dumpsys isub 2>/dev/null | grep '{id=' | grep 'simSlotIndex=$slotIndex' | head -n 1 | sed -n 's/.*{id=\([0-9]*\).*/\1/p')
+            iif=""
+            if [ -n "${'$'}sid" ]; then
+              iif=${'$'}(dumpsys connectivity 2>/dev/null | grep 'NetworkAgentInfo{' | grep 'Transports: CELLULAR' | grep 'IMS' | grep "mSubId = ${'$'}sid]" | sed -n 's/.*InterfaceName: \([^ ]*\).*/\1/p' | head -n 1)
+            fi
+            [ -z "${'$'}iif" ] && iif="$fallbackIms"
+            settings put system $settingKey $vt 2>/dev/null || true
+            cmd phone ims $imsCmd -s $slotIndex 2>/dev/null || true
+            other_vt=${'$'}(settings get system $otherKey 2>/dev/null | tr -dc '0-9')
+            any_on=0
+            [ "$vt" = "0" ] && any_on=1
+            [ "${'$'}{other_vt:-0}" = "0" ] && any_on=1
+            resetprop persist.dbg.ims_volte_enable "${'$'}any_on" 2>/dev/null || setprop persist.dbg.ims_volte_enable "${'$'}any_on" 2>/dev/null || true
+            resetprop persist.vendor.mtk.volte.enable "${'$'}any_on" 2>/dev/null || setprop persist.vendor.mtk.volte.enable "${'$'}any_on" 2>/dev/null || true
+            if [ "$slotIndex" -eq 0 ]; then
+              settings put system prefered_ims_call $flag 2>/dev/null || true
+            fi
+            if [ -d "/sys/class/net/${'$'}iif" ]; then
+              /system/bin/ip link set dev "${'$'}iif" $linkAct 2>/dev/null || true
+            fi
+            echo "OK|${'$'}iif"
             """.trimIndent(),
             timeoutSecs = 20
         )
-        if (res.output.contains("OK")) {
-            if (enable) "VoLTE / IMS (rmnet1) enabled. Toggle Airplane Mode once if IMS takes a few seconds to re-register."
-            else "VoLTE / IMS (rmnet1) disabled (voice falls back to 2G/3G CS). Toggle Airplane Mode once if the carrier re-brings rmnet1 up."
+        val okLine = res.output.lines().firstOrNull { it.startsWith("OK|") }
+        if (okLine != null) {
+            val iface = okLine.removePrefix("OK|").ifBlank { fallbackIms }
+            val simLabel = "SIM ${slotIndex + 1}"
+            if (enable) "$simLabel VoLTE / IMS ($iface) enabled. Toggle Airplane Mode once if IMS takes a few seconds to register."
+            else "$simLabel VoLTE / IMS ($iface) disabled independently (other SIM untouched). Toggle Airplane Mode once if the carrier re-brings $iface up."
         } else {
-            "Failed to update VoLTE/rmnet1: ${res.stderr.ifBlank { res.output }}"
+            "Failed to update SIM ${slotIndex + 1} VoLTE: ${res.stderr.ifBlank { res.output }}"
         }
     }
+
+    suspend fun setVolteEnabled(enable: Boolean): String = setVolteSlotEnabled(0, enable)
 }

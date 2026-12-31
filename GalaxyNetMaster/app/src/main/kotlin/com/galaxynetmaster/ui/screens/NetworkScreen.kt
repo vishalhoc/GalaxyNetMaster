@@ -419,64 +419,104 @@ fun NetworkScreen() {
             }
         }
 
-        // VoLTE / IMS (rmnet1) Control Card
+        // Dual-SIM VoLTE / IMS (separate SIM 1 & SIM 2 rmnet) Control Card
         SectionCard(
-            title = "VoLTE / IMS (rmnet1)",
+            title = "Dual-SIM VoLTE / IMS",
             icon = Icons.Filled.PhoneInTalk,
-            subtitle = "Turn off rmnet1 & VoLTE/ViLTE anytime (voice falls back to 2G/3G CS)",
+            subtitle = "Toggle SIM 1 and SIM 2 IMS/VoLTE rmnet independently (detected live)",
             badge = {
+                val activeCount = volteStatus.slots.count { it.enabled }
                 StatusPill(
-                    label = if (volteStatus.enabled) "VOLTE ON" else "VOLTE OFF",
-                    active = volteStatus.enabled,
-                    activeColor = if (volteStatus.rmnet1Up) Success else Warning
+                    label = if (volteStatus.slots.isNotEmpty()) "$activeCount/${volteStatus.slots.size} ON"
+                            else if (volteStatus.enabled) "VOLTE ON" else "VOLTE OFF",
+                    active = activeCount > 0 || volteStatus.enabled,
+                    activeColor = Success
                 )
             }
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        if (volteStatus.enabled) "IMS / VoLTE Active" else "VoLTE Disabled (CS Voice)",
-                        style = MaterialTheme.typography.bodyMedium,
-                        fontWeight = FontWeight.Bold,
-                        color = if (volteStatus.enabled) Success else Warning
-                    )
-                    Text(
-                        "rmnet1: ${if (volteStatus.rmnet1Up) "UP" else "DOWN"}${if (volteStatus.rmnet1Ip6.isNotBlank()) " · ${volteStatus.rmnet1Ip6}" else ""}",
-                        style = MaterialTheme.typography.labelSmall,
-                        fontFamily = FontFamily.Monospace,
-                        color = TextSecondary
-                    )
-                    Text(
-                        "Sets Samsung voicecall_type=${if (volteStatus.enabled) "0" else "1"} + MTK/DBG VoLTE props and brings rmnet1 ${if (volteStatus.enabled) "up" else "down"}.",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = TextTertiary
-                    )
-                }
-                Spacer(Modifier.width(10.dp))
-                Switch(
-                    checked = volteStatus.enabled,
-                    enabled = !volteSwitching,
-                    onCheckedChange = { enable ->
-                        coroutineScope.launch {
-                            volteSwitching = true
-                            actionMsg = NetMgr.setVolteEnabled(enable)
-                            delay(1000)
-                            volteStatus = NetMgr.getVolteStatus()
-                            val scan = NetMgr.getDetailedInterfaceScan()
-                            interfaces = scan.interfaces
-                            volteSwitching = false
-                        }
-                    },
-                    colors = SwitchDefaults.colors(
-                        checkedThumbColor = Color.White,
-                        checkedTrackColor = Success,
-                        uncheckedTrackColor = DarkCardBorder
+            val slotList = volteStatus.slots.ifEmpty {
+                listOf(
+                    NetMgr.VolteSlotStatus(
+                        slotIndex = 0,
+                        carrierName = "SIM 1",
+                        dataIface = "rmnet0",
+                        imsIface = "rmnet1",
+                        imsUp = volteStatus.rmnet1Up,
+                        imsIp6 = volteStatus.rmnet1Ip6,
+                        enabled = volteStatus.enabled,
+                        voicecallType = volteStatus.voicecallType
+                    ),
+                    NetMgr.VolteSlotStatus(
+                        slotIndex = 1,
+                        carrierName = "SIM 2",
+                        dataIface = "rmnet4",
+                        imsIface = "rmnet5",
+                        imsUp = false,
+                        enabled = true
                     )
                 )
+            }
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                slotList.forEachIndexed { idx, slot ->
+                    if (idx > 0) {
+                        HorizontalDivider(color = DarkCardBorder)
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    "SIM ${slot.slotIndex + 1} · ${slot.carrierName}",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (slot.enabled) Success else Warning
+                                )
+                                if (slot.isDefaultData) {
+                                    StatusPill(label = "DATA SIM", active = true, activeColor = AccentBlue)
+                                }
+                            }
+                            Text(
+                                "IMS ${slot.imsIface}: ${if (slot.imsUp) "UP" else "DOWN"} · Data ${slot.dataIface}" +
+                                    if (slot.imsIp6.isNotBlank()) " · ${slot.imsIp6}" else "",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontFamily = FontFamily.Monospace,
+                                color = TextSecondary
+                            )
+                            Text(
+                                "voicecall_type${if (slot.slotIndex == 1) "2" else ""}=${slot.voicecallType} · cmd phone ims ${if (slot.enabled) "enable" else "disable"} -s ${slot.slotIndex}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TextTertiary
+                            )
+                        }
+                        Spacer(Modifier.width(10.dp))
+                        Switch(
+                            checked = slot.enabled,
+                            enabled = !volteSwitching,
+                            onCheckedChange = { enable ->
+                                coroutineScope.launch {
+                                    volteSwitching = true
+                                    actionMsg = NetMgr.setVolteSlotEnabled(slot.slotIndex, enable)
+                                    delay(1000)
+                                    volteStatus = NetMgr.getVolteStatus()
+                                    val scan = NetMgr.getDetailedInterfaceScan()
+                                    interfaces = scan.interfaces
+                                    volteSwitching = false
+                                }
+                            },
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = Color.White,
+                                checkedTrackColor = Success,
+                                uncheckedTrackColor = DarkCardBorder
+                            )
+                        )
+                    }
+                }
             }
         }
 

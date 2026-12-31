@@ -325,7 +325,10 @@ set_upstream_gro() {
     want="$1" # off | on
     et=$(find_ethtool || true)
     [ -n "$et" ] || return 0
+    # Only touch active INTERNET cellular interfaces (skip IMS/VoLTE interfaces!)
+    ims_ifs=$(dumpsys connectivity 2>/dev/null | grep 'NetworkAgentInfo{' | grep 'Transports: CELLULAR' | grep 'IMS' | sed -n 's/.*InterfaceName: \([^ ]*\).*/\1/p' | tr '\n' ' ')
     for d in $(ls /sys/class/net 2>/dev/null | grep -E '^(rmnet|ccmni)[0-9]+$'); do
+        case " $ims_ifs " in *" $d "*) continue ;; esac
         "$IP_BIN" addr show dev "$d" 2>/dev/null | grep -q 'inet' || continue
         cur=$("$et" -k "$d" 2>/dev/null | awk '/^generic-receive-offload:/ {print $2}')
         if [ "$cur" != "$want" ] && [ -n "$cur" ]; then
@@ -335,11 +338,46 @@ set_upstream_gro() {
     done
 }
 
+sync_dual_sim_fastpath_and_aqm() {
+    up_in=$(get_upstream_iface)
+    base="${up_in#v4-}"
+    case "$base" in
+        rmnet[0-9]*)
+            idx="${base#rmnet}"
+            if [ -w /sys/module/eccmni/parameters/fastpath_ccmni_idx ]; then
+                cur_idx=$(cat /sys/module/eccmni/parameters/fastpath_ccmni_idx 2>/dev/null | tr -dc '0-9-')
+                [ "$cur_idx" != "$idx" ] && echo "$idx" > /sys/module/eccmni/parameters/fastpath_ccmni_idx 2>/dev/null || true
+            fi
+            printf '%s\n' "$idx" > "$STATE_DIR/fastpath_ccmni_idx" 2>/dev/null || true
+            if [ -d "/sys/class/net/$base" ]; then
+                "$IP_BIN" link set dev "$base" txqueuelen 2000 2>/dev/null || true
+                if [ -x "$TC_BIN" ]; then
+                    mtu_val=$(cat "/sys/class/net/$base/mtu" 2>/dev/null | tr -dc '0-9')
+                    [ -z "$mtu_val" ] && mtu_val=1400
+                    [ "$mtu_val" -gt 1400 ] && mtu_val=1400
+                    cur_q=$("$TC_BIN" qdisc show dev "$base" 2>/dev/null)
+                    case "$cur_q" in
+                        *"target 2ms"*"interval 25ms"*) ;;
+                        *"qdisc mq "*)
+                            "$TC_BIN" qdisc replace dev "$base" parent :1 fq_codel limit 1024 flows 1024 target 3ms interval 40ms quantum "$mtu_val" 2>/dev/null || true
+                            "$TC_BIN" qdisc replace dev "$base" parent :2 fq_codel limit 1024 flows 1024 target 2ms interval 25ms quantum "$mtu_val" ecn 2>/dev/null || true
+                            ;;
+                        *)
+                            "$TC_BIN" qdisc replace dev "$base" root fq_codel limit 1024 flows 1024 target 2ms interval 25ms quantum "$mtu_val" ecn 2>/dev/null || true
+                            ;;
+                    esac
+                fi
+            fi
+            ;;
+    esac
+}
+
 tune_ncm_link() {
     ncm_if="$1"
     [ -d "/sys/class/net/$ncm_if" ] || return 1
     raw_on=$(is_raw_mode)
     set_upstream_gro off
+    sync_dual_sim_fastpath_and_aqm
     # Never flush IP addresses — Android Tethering owns DHCP/IP/NAT/BPF offload!
     "$IP_BIN" link set dev "$ncm_if" txqueuelen 3000 2>/dev/null || true
     for q in /sys/class/net/"$ncm_if"/queues/rx-*/rps_cpus /sys/class/net/"$ncm_if"/queues/tx-*/xps_cpus; do
