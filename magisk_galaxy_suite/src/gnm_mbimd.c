@@ -484,6 +484,43 @@ static uint32_t encode_snr(int db) {
 	return (uint32_t)v;
 }
 
+static uint32_t build_ip_config_info(uint8_t *info) {
+	uint32_t cur = 60;
+	uint32_t dns_cnt = g_dns2 ? 2U : (g_dns1 ? 1U : 0U);
+	uint32_t v6_avail = g_has_ipv6 ? 0x03U : 0x00U;
+	memset(info, 0, 256);
+	put32(info + 0, 0);
+	put32(info + 4, 0x0FU);      /* IPv4: Addr|GW|DNS|MTU */
+	put32(info + 8, v6_avail);   /* IPv6: Addr|GW when dual-stack enabled */
+	put32(info + 12, 1);
+	put32(info + 16, cur);
+	put32(info + cur, 24);
+	memcpy(info + cur + 4, &g_client_ip, 4);
+	cur += 8;
+	if (g_has_ipv6) {
+		put32(info + 20, 1);
+		put32(info + 24, cur);
+		put32(info + cur, 64);
+		memcpy(info + cur + 4, g_client_ip6, 16);
+		cur += 20;
+	}
+	put32(info + 28, cur);
+	memcpy(info + cur, &g_gw_ip, 4);
+	cur += 4;
+	if (g_has_ipv6) {
+		put32(info + 32, cur);
+		memcpy(info + cur, g_gw_ip6, 16);
+		cur += 16;
+	}
+	put32(info + 36, dns_cnt);
+	put32(info + 40, dns_cnt ? cur : 0);
+	if (g_dns1) { memcpy(info + cur, &g_dns1, 4); cur += 4; }
+	if (g_dns2) { memcpy(info + cur, &g_dns2, 4); cur += 4; }
+	put32(info + 52, g_mtu);
+	put32(info + 56, g_has_ipv6 ? g_mtu : 0);
+	return cur;
+}
+
 static void refresh_live_state_ex(int fd, int force, int emit_ind) {
 	time_t now = time(NULL);
 	if (!force && g_last_refresh != 0 && (now - g_last_refresh) < 2) return;
@@ -497,6 +534,36 @@ static void refresh_live_state_ex(int fd, int force, int emit_ind) {
 	uint32_t prev_nr = g_has_nr;
 	uint32_t prev_rssi = g_rssi;
 	uint64_t prev_dl = g_dl_bps;
+	uint32_t prev_dns1 = g_dns1, prev_dns2 = g_dns2, prev_mtu = g_mtu;
+
+	/* Pull live DNS/MTU/APN written by gnm_usb_mbim_ctl.sh hot-reload on SIM switch! */
+	FILE *cf = fopen("/data/local/tmp/galaxy_suite_mbim_live.cfg", "r");
+	if (cf) {
+		char line[256];
+		if (fgets(line, sizeof(line), cf)) {
+			line[strcspn(line, "\r\n")] = '\0';
+			char *toks[7] = {0};
+			int ti = 0;
+			char *p = line;
+			toks[ti++] = p;
+			while (*p && ti < 7) {
+				if (*p == '|') { *p = '\0'; toks[ti++] = p + 1; }
+				p++;
+			}
+			if (toks[0] && toks[0][0]) inet_pton(AF_INET, toks[0], &g_dns1);
+			if (toks[1] && toks[1][0]) inet_pton(AF_INET, toks[1], &g_dns2);
+			else if (toks[0] && toks[0][0]) g_dns2 = 0;
+			if (toks[2] && toks[2][0]) {
+				int lm = atoi(toks[2]);
+				if (lm >= 1280 && lm <= 1500) g_mtu = (uint32_t)lm;
+			}
+			if (toks[3] && toks[3][0]) {
+				strncpy(g_apn, toks[3], sizeof(g_apn) - 1);
+				g_apn[sizeof(g_apn) - 1] = '\0';
+			}
+		}
+		fclose(cf);
+	}
 
 	char tmp[512];
 	/* Read live mbim0 MTU and IPv6 availability (set by gnm_usb_mbim_ctl.sh) */
@@ -633,16 +700,24 @@ static void refresh_live_state_ex(int fd, int force, int emit_ind) {
 		if (g_dl_bps < 480000000ULL) g_dl_bps = 480000000ULL;
 		if (g_ul_bps < 480000000ULL) g_ul_bps = 480000000ULL;
 	}
+	int ip_chg = (prev_dns1 != g_dns1 || prev_dns2 != g_dns2 || prev_mtu != g_mtu);
 	int slot_chg = (prev_slot != g_active_slot || strcmp(prev_op, g_operator) != 0 || strcmp(prev_plmn, g_plmn) != 0);
 	int dc_chg = (prev_dc != g_active_dc || prev_nr != g_has_nr || prev_dl != g_dl_bps);
 	int rssi_chg = (abs((int)g_rssi - (int)prev_rssi) >= 2);
-	if (slot_chg || dc_chg) {
-		fprintf(stderr, "gnm_mbimd: radio slot=%u op='%s' plmn=%s dc=0x%x nr=%u mtu=%u v6=%u rssi=%u ul=%llu dl=%llu bps (slot_chg=%d dc_chg=%d)\n",
-			g_active_slot, g_operator, g_plmn, g_active_dc, g_has_nr, g_mtu, g_has_ipv6, g_rssi,
-			(unsigned long long)g_ul_bps, (unsigned long long)g_dl_bps, slot_chg, dc_chg);
+	if (slot_chg || dc_chg || ip_chg) {
+		fprintf(stderr, "gnm_mbimd: radio slot=%u op='%s' plmn=%s apn=%s dc=0x%x nr=%u mtu=%u v6=%u rssi=%u (slot_chg=%d dc_chg=%d ip_chg=%d)\n",
+			g_active_slot, g_operator, g_plmn, g_apn, g_active_dc, g_has_nr, g_mtu, g_has_ipv6, g_rssi,
+			slot_chg, dc_chg, ip_chg);
 	}
-	if (emit_ind && fd >= 0 && (slot_chg || dc_chg || rssi_chg || force)) {
+	if (emit_ind && fd >= 0 && (slot_chg || dc_chg || rssi_chg || ip_chg || force)) {
 		emit_slot_changed_indications(fd, slot_chg || force, dc_chg || force, rssi_chg || force);
+		if (g_connected && (ip_chg || slot_chg)) {
+			uint8_t ipinfo[256];
+			uint32_t iplen = build_ip_config_info(ipinfo);
+			send_indicate(fd, UUID_BASIC_CONNECT, CID_IP_CONFIGURATION, ipinfo, iplen);
+			fprintf(stderr, "gnm_mbimd: pushed live IP_CONFIG mtu=%u dns1=0x%x dns2=0x%x\n",
+				g_mtu, g_dns1, g_dns2);
+		}
 	}
 }
 

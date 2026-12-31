@@ -333,17 +333,30 @@ cmd_set_fastpath() {
 
 tune_active_cellular_aqm() {
     # Sync dynamic dual-SIM fast-path ccmni index (0=rmnet0/SIM1, 4=rmnet4/SIM2)
-    # and apply low-latency media-streaming fq_codel to ANY active internet rmnet*!
+    # CRITICAL: When IPv4 runs over CLAT 464xlat (v4-rmnet*, e.g. Jio IPv6-only), raw-IP fast-path
+    # bypasses prog_clatd_schedcls_egress4/ingress6 BPF and breaks forwarded TCP ("No Internet")!
     up_in="$1"
     base="${up_in#v4-}"
+    is_clat=0
+    case "$up_in" in v4-*) is_clat=1 ;; esac
     case "$base" in
         rmnet[0-9]*)
             idx="${base#rmnet}"
+            want_fp_idx="$idx"
+            want_mbim_fp=$(get_mbim_fastpath)
+            if [ "$is_clat" -eq 1 ]; then
+                want_fp_idx="-1"
+                want_mbim_fp="0"
+            fi
             if [ -w /sys/module/eccmni/parameters/fastpath_ccmni_idx ]; then
                 cur_idx=$(cat /sys/module/eccmni/parameters/fastpath_ccmni_idx 2>/dev/null | tr -dc '0-9-')
-                [ "$cur_idx" != "$idx" ] && echo "$idx" > /sys/module/eccmni/parameters/fastpath_ccmni_idx 2>/dev/null || true
+                [ "$cur_idx" != "$want_fp_idx" ] && echo "$want_fp_idx" > /sys/module/eccmni/parameters/fastpath_ccmni_idx 2>/dev/null || true
             fi
-            printf '%s\n' "$idx" > "$STATE_DIR/fastpath_ccmni_idx" 2>/dev/null || true
+            if [ -w "$MBIM_FUNC/fastpath" ]; then
+                cur_mfp=$(cat "$MBIM_FUNC/fastpath" 2>/dev/null | tr -dc '0-9')
+                [ "$cur_mfp" != "$want_mbim_fp" ] && echo "$want_mbim_fp" > "$MBIM_FUNC/fastpath" 2>/dev/null || true
+            fi
+            printf '%s\n' "$want_fp_idx" > "$STATE_DIR/fastpath_ccmni_idx" 2>/dev/null || true
             ;;
     esac
     if [ -n "$base" ] && [ -d "/sys/class/net/$base" ]; then
@@ -579,8 +592,13 @@ ensure_mbim_rules() {
             "$IP_BIN" rule del priority 20981 2>/dev/null || true
             err=$("$IP_BIN" rule add priority 20981 from "$MBIM_SUBNET" lookup "$up4" 2>&1) || log_mbim "WARN: ip rule 20981 add failed: $err"
         fi
-        "$IPT_BIN" -w 2 -t nat -S POSTROUTING 2>/dev/null | grep -Fq "$TAG" || \
+        if ! "$IPT_BIN" -w 2 -t nat -S POSTROUTING 2>/dev/null | grep -Fq -- "-o $up4 "; then
+            "$IPT_BIN" -w 2 -t nat -S POSTROUTING 2>/dev/null | grep "$TAG" | while read -r rule; do
+                del_rule=$(printf '%s' "$rule" | sed 's/^-A /-D /')
+                eval "$IPT_BIN -w 2 -t nat $del_rule" 2>/dev/null || true
+            done
             "$IPT_BIN" -w 2 -t nat -I POSTROUTING 1 -s "$MBIM_SUBNET" -o "$up4" -m comment --comment "$TAG" -j MASQUERADE 2>/dev/null || true
+        fi
         "$IPT_BIN" -w 2 -S FORWARD 2>/dev/null | grep -Fq "i mbim0 -o $up4" || \
             "$IPT_BIN" -w 2 -I FORWARD 1 -i mbim0 -o "$up4" -m comment --comment "$TAG" -j ACCEPT 2>/dev/null || true
         "$IPT_BIN" -w 2 -S FORWARD 2>/dev/null | grep -Fq "i $up4 -o mbim0" || \
@@ -718,6 +736,7 @@ setup_mbim_net() {
         ensure_mbim_rules "$up4" "$up6"
         printf '%s\n' "$primary_up" > "$MBIM_UP_FILE"
         printf '%s|%s|%s|%s|%s|%s|%s|%s\n' "$up4" "$up6" "$up_mtu" "$slot" "$apn" "$plmn" "$dns1" "$dns2" > "$MBIM_SIG_FILE"
+        printf '%s|%s|%s|%s|%s|%s|%s\n' "$dns1" "$dns2" "$up_mtu" "$apn" "$slot" "$up4" "$up6" > /data/local/tmp/galaxy_suite_mbim_live.cfg
         kill -USR1 "$d_pid" 2>/dev/null || true
         log_mbim "MBIM hot-reloaded (USR1 pid=$d_pid): mtu=$up_mtu up4=$up4 up6=$up6 slot=$slot sub=$subid op='$op' plmn=$plmn apn=$apn dns=$dns1,$dns2 dns6=$dns6"
         return 0
@@ -767,6 +786,7 @@ setup_mbim_net() {
     [ -n "$primary_up" ] && tune_active_cellular_aqm "$primary_up"
     printf '%s\n' "$primary_up" > "$MBIM_UP_FILE"
     printf '%s|%s|%s|%s|%s|%s|%s|%s\n' "$up4" "$up6" "$up_mtu" "$slot" "$apn" "$plmn" "$dns1" "$dns2" > "$MBIM_SIG_FILE"
+    printf '%s|%s|%s|%s|%s|%s|%s\n' "$dns1" "$dns2" "$up_mtu" "$apn" "$slot" "$up4" "$up6" > /data/local/tmp/galaxy_suite_mbim_live.cfg
     sleep 0.4
     ensure_mbim_rules "$up4" "$up6"
     agg_us=$(get_mbim_agg_us)

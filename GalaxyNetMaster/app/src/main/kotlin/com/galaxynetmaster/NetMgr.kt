@@ -612,6 +612,7 @@ object NetMgr {
             [ "$vt" = "0" ] && any_on=1
             [ "${'$'}{other_vt:-0}" = "0" ] && any_on=1
             resetprop persist.dbg.ims_volte_enable "${'$'}any_on" 2>/dev/null || setprop persist.dbg.ims_volte_enable "${'$'}any_on" 2>/dev/null || true
+            resetprop persist.dbg.volte_avail_ovr "${'$'}any_on" 2>/dev/null || setprop persist.dbg.volte_avail_ovr "${'$'}any_on" 2>/dev/null || true
             resetprop persist.vendor.mtk.volte.enable "${'$'}any_on" 2>/dev/null || setprop persist.vendor.mtk.volte.enable "${'$'}any_on" 2>/dev/null || true
             if [ "$slotIndex" -eq 0 ]; then
               settings put system prefered_ims_call $flag 2>/dev/null || true

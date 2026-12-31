@@ -341,14 +341,26 @@ set_upstream_gro() {
 sync_dual_sim_fastpath_and_aqm() {
     up_in=$(get_upstream_iface)
     base="${up_in#v4-}"
+    is_clat=0
+    case "$up_in" in v4-*) is_clat=1 ;; esac
     case "$base" in
         rmnet[0-9]*)
             idx="${base#rmnet}"
+            want_fp_idx="$idx"
+            want_ncm_fp=$(get_ncm_fastpath)
+            if [ "$is_clat" -eq 1 ]; then
+                want_fp_idx="-1"
+                want_ncm_fp="0"
+            fi
             if [ -w /sys/module/eccmni/parameters/fastpath_ccmni_idx ]; then
                 cur_idx=$(cat /sys/module/eccmni/parameters/fastpath_ccmni_idx 2>/dev/null | tr -dc '0-9-')
-                [ "$cur_idx" != "$idx" ] && echo "$idx" > /sys/module/eccmni/parameters/fastpath_ccmni_idx 2>/dev/null || true
+                [ "$cur_idx" != "$want_fp_idx" ] && echo "$want_fp_idx" > /sys/module/eccmni/parameters/fastpath_ccmni_idx 2>/dev/null || true
             fi
-            printf '%s\n' "$idx" > "$STATE_DIR/fastpath_ccmni_idx" 2>/dev/null || true
+            if [ -w "$NCM_FUNC/fastpath" ]; then
+                cur_nfp=$(cat "$NCM_FUNC/fastpath" 2>/dev/null | tr -dc '0-9')
+                [ "$cur_nfp" != "$want_ncm_fp" ] && echo "$want_ncm_fp" > "$NCM_FUNC/fastpath" 2>/dev/null || true
+            fi
+            printf '%s\n' "$want_fp_idx" > "$STATE_DIR/fastpath_ccmni_idx" 2>/dev/null || true
             if [ -d "/sys/class/net/$base" ]; then
                 "$IP_BIN" link set dev "$base" txqueuelen 2000 2>/dev/null || true
                 if [ -x "$TC_BIN" ]; then

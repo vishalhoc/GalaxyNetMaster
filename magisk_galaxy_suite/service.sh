@@ -1668,11 +1668,19 @@ fi
     enforce_volte_off_slots() {
         local off_file="$ETH_STATE/volte_off_slots"
         [ -s "$off_file" ] || return 0
+        local both_off=1
+        grep -qx '0' "$off_file" 2>/dev/null || both_off=0
+        grep -qx '1' "$off_file" 2>/dev/null || both_off=0
+        if [ "$both_off" = "1" ]; then
+            [ "$(getprop persist.dbg.volte_avail_ovr 2>/dev/null)" != "0" ] && (resetprop persist.dbg.volte_avail_ovr 0 2>/dev/null || setprop persist.dbg.volte_avail_ovr 0 2>/dev/null || true)
+            [ "$(getprop persist.dbg.ims_volte_enable 2>/dev/null)" != "0" ] && (resetprop persist.dbg.ims_volte_enable 0 2>/dev/null || setprop persist.dbg.ims_volte_enable 0 2>/dev/null || true)
+            [ "$(getprop persist.vendor.mtk.volte.enable 2>/dev/null)" != "0" ] && (resetprop persist.vendor.mtk.volte.enable 0 2>/dev/null || setprop persist.vendor.mtk.volte.enable 0 2>/dev/null || true)
+        fi
         while read -r sl; do
             case "$sl" in 0|1) ;; *) continue ;; esac
-            local fb="rmnet1" vkey="voicecall_type" mprop="persist.sys.ims.supportmmtel1"
+            local fb="rmnet1" vkey="voicecall_type" tkey="videocall_type" mprop="persist.sys.ims.supportmmtel1"
             if [ "$sl" = "1" ]; then
-                fb="rmnet5"; vkey="voicecall_type2"; mprop="persist.sys.ims.supportmmtel2"
+                fb="rmnet5"; vkey="voicecall_type2"; tkey="videocall_type2"; mprop="persist.sys.ims.supportmmtel2"
             fi
             local iif=""
             [ -r "$ETH_STATE/ims_iface_slot$sl" ] && iif=$(cat "$ETH_STATE/ims_iface_slot$sl" 2>/dev/null | tr -d ' \r\n')
@@ -1680,12 +1688,22 @@ fi
             if [ "$(getprop "$mprop" 2>/dev/null)" != "0" ]; then
                 resetprop "$mprop" 0 2>/dev/null || setprop "$mprop" 0 2>/dev/null || true
             fi
+            local need_down=0
+            if [ "$(settings get system "$vkey" 2>/dev/null | tr -dc '0-9')" != "1" ]; then
+                settings put system "$vkey" 1 2>/dev/null || true
+                settings put system "$tkey" 1 2>/dev/null || true
+                need_down=1
+            fi
             if [ -d "/sys/class/net/$iif" ]; then
                 local flg
                 flg=$(cat "/sys/class/net/$iif/flags" 2>/dev/null)
                 if [ -n "$flg" ] && [ $((flg & 1)) -ne 0 ]; then
-                    settings put system "$vkey" 1 2>/dev/null || true
-                    cmd phone ims disable -s "$sl" 2>/dev/null || true
+                    need_down=1
+                fi
+            fi
+            if [ "$need_down" = "1" ]; then
+                cmd phone ims disable -s "$sl" 2>/dev/null || true
+                if [ -d "/sys/class/net/$iif" ]; then
                     /system/bin/ip -6 addr flush dev "$iif" scope global 2>/dev/null || true
                     /system/bin/ip link set dev "$iif" down 2>/dev/null || true
                 fi
