@@ -99,6 +99,33 @@ data class SignalInfo(
     val networkType: String = "", val operator: String = "", val plmn: String = ""
 )
 
+data class LiveSignalReport(
+    val timestampMs: Long = 0L,
+    val simSlot: Int = 0,
+    val operator: String = "",
+    val plmn: String = "",
+    val rat: String = "",
+    val isNr: Boolean = false,
+    val isNrSa: Boolean = false,
+    val band: String = "",
+    val arfcn: Int = 0,
+    val frequencyMhz: Double = 0.0,
+    val bandwidthMhz: Int = 0,
+    val pci: String = "",
+    val rsrp: Int = -999,
+    val rsrq: Int = -999,
+    val sinr: Int = -999,
+    val rssi: Int = -999,
+    val cqi: Int = -1,
+    val ta: Int = -1,
+    val level: Int = 0,
+    val source: String = "",
+    val score: Int = 0,
+    val rating: String = "No Signal",
+    val dumpLatencyMs: Long = 0L,
+    val neighborCount: Int = 0
+)
+
 data class ModemStatus(
     val simSlot: Int = 0,
     val volte: Boolean = false, val vowifi: Boolean = false,
@@ -268,6 +295,251 @@ object ModemManager {
             plmn = RootShell.getProp("gsm.operator.numeric").split(",").getOrElse(safeSlot) { "" }.trim(),
             networkType = RootShell.getProp("gsm.network.type").split(",").getOrElse(safeSlot) { "" }.trim(),
             nrType = RootShell.getProp("ril.nrnetworktype").split(",").getOrElse(safeSlot) { "" }.trim()
+        )
+    }
+
+    suspend fun getDualLiveSignalReports(): Pair<LiveSignalReport, LiveSignalReport> = withContext(Dispatchers.IO) {
+        val t0 = System.currentTimeMillis()
+        val cmd = """
+            echo "GNM_A=${'$'}(getprop gsm.operator.alpha 2>/dev/null)"
+            echo "GNM_P=${'$'}(getprop gsm.operator.numeric 2>/dev/null)"
+            echo "GNM_T=${'$'}(getprop gsm.network.type 2>/dev/null)"
+            dumpsys telephony.registry 2>/dev/null | grep -E '^\s*Phone Id=|mServiceState=|mSignalStrength=|mCellInfo='
+        """.trimIndent()
+        val out = RootShell.run(cmd, timeoutSecs = 4).stdout
+        val elapsed = (System.currentTimeMillis() - t0).coerceAtLeast(1L)
+
+        var alphas = emptyList<String>()
+        var plmns = emptyList<String>()
+        var types = emptyList<String>()
+        val bodyLines = ArrayList<String>(16)
+        for (line in out.lineSequence()) {
+            when {
+                line.startsWith("GNM_A=") -> alphas = line.removePrefix("GNM_A=").split(",")
+                line.startsWith("GNM_P=") -> plmns = line.removePrefix("GNM_P=").split(",")
+                line.startsWith("GNM_T=") -> types = line.removePrefix("GNM_T=").split(",")
+                else -> bodyLines.add(line)
+            }
+        }
+        val body = bodyLines.joinToString("\n")
+        val now = System.currentTimeMillis()
+        val r0 = parseLiveSignalFromBlock(
+            block = extractPhoneBlock(body, 0),
+            simSlot = 0,
+            opProp = alphas.getOrElse(0) { "" }.trim(),
+            plmnProp = plmns.getOrElse(0) { "" }.trim(),
+            netProp = types.getOrElse(0) { "" }.trim(),
+            nowMs = now,
+            elapsedMs = elapsed
+        )
+        val r1 = parseLiveSignalFromBlock(
+            block = extractPhoneBlock(body, 1),
+            simSlot = 1,
+            opProp = alphas.getOrElse(1) { "" }.trim(),
+            plmnProp = plmns.getOrElse(1) { "" }.trim(),
+            netProp = types.getOrElse(1) { "" }.trim(),
+            nowMs = now,
+            elapsedMs = elapsed
+        )
+        r0 to r1
+    }
+
+    suspend fun getLiveSignalReport(simSlot: Int = 0): LiveSignalReport = withContext(Dispatchers.IO) {
+        val pair = getDualLiveSignalReports()
+        if (simSlot == 1) pair.second else pair.first
+    }
+
+    private fun computePlacementScore(rsrp: Int, rsrq: Int, sinr: Int): Pair<Int, String> {
+        var totalWeight = 0.0
+        var weightedSum = 0.0
+        if (sinr in -30..50) {
+            val s = ((sinr + 5).toFloat() / 30f).coerceIn(0f, 1f) * 100f
+            weightedSum += s * 0.45
+            totalWeight += 0.45
+        }
+        if (rsrp in -156..-31) {
+            val s = ((rsrp + 120).toFloat() / 50f).coerceIn(0f, 1f) * 100f
+            weightedSum += s * 0.35
+            totalWeight += 0.35
+        }
+        if (rsrq in -43..-1) {
+            val s = ((rsrq + 20).toFloat() / 15f).coerceIn(0f, 1f) * 100f
+            weightedSum += s * 0.20
+            totalWeight += 0.20
+        }
+        if (totalWeight <= 0.0) return 0 to "No Signal"
+        val score = (weightedSum / totalWeight).roundToInt().coerceIn(0, 100)
+        val rating = when {
+            score >= 80 -> "Excellent"
+            score >= 60 -> "Good"
+            score >= 40 -> "Fair"
+            else -> "Poor"
+        }
+        return score to rating
+    }
+
+    private fun parseIntIn(text: String, regex: Regex, range: IntRange): Int? {
+        val v = regex.find(text)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: return null
+        return if (v in range) v else null
+    }
+
+    private fun parseLiveSignalFromBlock(
+        block: String,
+        simSlot: Int,
+        opProp: String,
+        plmnProp: String,
+        netProp: String,
+        nowMs: Long,
+        elapsedMs: Long
+    ): LiveSignalReport {
+        if (block.isBlank()) {
+            return LiveSignalReport(
+                timestampMs = nowMs, simSlot = simSlot, operator = opProp, plmn = plmnProp,
+                rat = netProp.ifBlank { "No Signal" }, source = "No telephony data", dumpLatencyMs = elapsedMs
+            )
+        }
+        val ssLine = block.lineSequence().firstOrNull { it.contains("mServiceState=") }.orEmpty()
+        val sigLine = block.lineSequence().firstOrNull { it.contains("mSignalStrength=") }.orEmpty()
+
+        val rawDataRat = Regex("""MobileDataRat=([^,\s}]+)""").find(ssLine)?.groupValues?.getOrNull(1).orEmpty()
+        val bwMhz = Regex("""mCellBandwidths=\[(\d+)""").find(ssLine)?.groupValues?.getOrNull(1)
+            ?.toIntOrNull()?.let { if (it >= 1000) it / 1000 else it } ?: 0
+        val chan = Regex("""mChannelNumber=(-?\d+)""").find(ssLine)?.groupValues?.getOrNull(1)
+            ?.toIntOrNull()?.takeIf { it in 1 until INT_MAX_SENTINEL } ?: 0
+        val op = opProp.ifBlank {
+            Regex("""mOperatorAlphaLong=([^,\s}]+)""").find(ssLine)?.groupValues?.getOrNull(1).orEmpty()
+        }
+
+        val nrCells = parseNrCellsFromBlock(block, bwMhz)
+        val lteCells = parseLteCellsFromBlock(block, bwMhz)
+        val servingNr = nrCells.firstOrNull { it.isServing }
+        val servingLte = lteCells.firstOrNull { it.isServing }
+
+        // Parse LIVE mSignalStrength line first (more frequent than cached mCellInfo!)
+        val nrChunk = Regex("""mNr=CellSignalStrengthNr:\{([^}]+)\}""").find(sigLine)?.groupValues?.getOrNull(1).orEmpty()
+        val lteChunk = Regex("""mLte=CellSignalStrengthLte:\s*(.*?)(?:,mNr=|,SignalBarInfo|\})""").find(sigLine)?.groupValues?.getOrNull(1).orEmpty()
+
+        val nrRsrp = parseIntIn(nrChunk, Regex("""ssRsrp\s*=\s*(-?\d+)"""), -156..-31)
+        val nrRsrq = parseIntIn(nrChunk, Regex("""ssRsrq\s*=\s*(-?\d+)"""), -43..-1)
+        val nrSinr = parseIntIn(nrChunk, Regex("""ssSinr\s*=\s*(-?\d+)"""), -30..50)
+        val nrLvl = parseIntIn(sigLine, Regex("""nrLevel\s*=\s*(\d+)"""), 0..4)
+            ?: parseIntIn(nrChunk, Regex("""level\s*=\s*(\d+)"""), 0..4)
+
+        val lteRsrp = parseIntIn(lteChunk, Regex("""rsrp=(-?\d+)"""), -156..-31)
+        val lteRsrq = parseIntIn(lteChunk, Regex("""rsrq=(-?\d+)"""), -43..-1)
+        val lteSinr = parseIntIn(lteChunk, Regex("""rssnr=(-?\d+)"""), -30..50)
+        val lteRssi = parseIntIn(lteChunk, Regex("""rssi=(-?\d+)"""), -125..-30)
+        val lteCqi = parseIntIn(lteChunk, Regex("""\bcqi=(\d+)"""), 0..15)
+        val lteTa = parseIntIn(lteChunk, Regex("""\bta=(\d+)"""), 0..1282)
+        val lteLvl = parseIntIn(sigLine, Regex("""lteLevel\s*=\s*(\d+)"""), 0..4)
+            ?: parseIntIn(lteChunk, Regex("""level=(\d+)"""), 0..4)
+
+        val isNrPrimary = sigLine.contains("primary=CellSignalStrengthNr") ||
+            rawDataRat.contains("NR", ignoreCase = true) ||
+            netProp.contains("NR", ignoreCase = true) ||
+            (nrRsrp != null && lteRsrp == null)
+        val isNrSa = rawDataRat.equals("NR_SA", ignoreCase = true) ||
+            netProp.equals("NR_SA", ignoreCase = true) ||
+            (isNrPrimary && lteRsrp == null)
+
+        val rsrp: Int
+        val rsrq: Int
+        val sinr: Int
+        val rssi: Int
+        val cqi: Int
+        val ta: Int
+        val level: Int
+        val source: String
+
+        if (isNrPrimary && (nrRsrp != null || servingNr != null)) {
+            rsrp = nrRsrp ?: servingNr?.ssRsrp ?: -999
+            rsrq = nrRsrq ?: servingNr?.ssRsrq ?: -999
+            sinr = nrSinr ?: servingNr?.ssSinr ?: -999
+            // Android reports LTE RSSI only when LTE anchor is active (NSA); never invent RSSI on NR SA
+            rssi = if (!isNrSa && lteRssi != null) lteRssi else -999
+            cqi = lteCqi ?: -1
+            ta = lteTa ?: -1
+            level = nrLvl ?: servingNr?.level ?: 0
+            source = if (nrRsrp != null) "mSignalStrength (NR)" else "mCellInfo (NR)"
+        } else if (lteRsrp != null || servingLte != null) {
+            rsrp = lteRsrp ?: servingLte?.rsrp ?: -999
+            rsrq = lteRsrq ?: servingLte?.rsrq ?: -999
+            sinr = lteSinr ?: servingLte?.rssnr ?: -999
+            rssi = lteRssi ?: -999
+            cqi = lteCqi ?: (servingLte?.cqi?.takeIf { it in 0..15 } ?: -1)
+            val cellTa = parseIntIn(
+                block.lineSequence().firstOrNull { it.contains("mCellInfo=") }.orEmpty(),
+                Regex("""\bta=(\d+)"""), 0..1282
+            )
+            ta = lteTa ?: cellTa ?: -1
+            level = lteLvl ?: servingLte?.level ?: 0
+            source = if (lteRsrp != null) "mSignalStrength (LTE)" else "mCellInfo (LTE)"
+        } else {
+            rsrp = -999; rsrq = -999; sinr = -999; rssi = lteRssi ?: -999
+            cqi = -1; ta = -1; level = 0; source = "Unavailable"
+        }
+
+        val arfcn = when {
+            isNrPrimary -> servingNr?.arfcn?.takeIf { it > 0 } ?: chan
+            else -> servingLte?.earfcn?.takeIf { it > 0 } ?: chan
+        }
+        val band = when {
+            isNrPrimary -> {
+                val rawB = servingNr?.bands.orEmpty()
+                if (rawB.isNotBlank()) normalizeNrBand(rawB, arfcn) else nrArfcnToBand(arfcn)
+            }
+            servingLte != null && servingLte.bands.isNotBlank() -> servingLte.bands
+            else -> ""
+        }
+        val freqMhz = when {
+            isNrPrimary && arfcn > 0 -> nrArfcnToFreqMhz(arfcn)
+            !isNrPrimary && arfcn > 0 -> lteEarfcnToFreqMhz(arfcn)
+            else -> 0.0
+        }
+        val pci = when {
+            isNrPrimary -> servingNr?.pci?.takeIf { it != "?" && it.isNotBlank() }.orEmpty()
+            else -> servingLte?.pci?.takeIf { it != "?" && it.isNotBlank() }.orEmpty()
+        }.ifBlank {
+            Regex("""mPci\s*=\s*([0-9*]+)""").find(ssLine)?.groupValues?.getOrNull(1)
+                ?.let { sanitizePci(it) } ?: "?"
+        }
+        val ratDisplay = when {
+            isNrSa -> "5G NR SA"
+            isNrPrimary -> "5G NR NSA"
+            rawDataRat.equals("LTE", true) || netProp.equals("LTE", true) -> "4G LTE"
+            rawDataRat.isNotBlank() -> rawDataRat
+            netProp.isNotBlank() -> netProp
+            else -> "Unknown"
+        }
+        val (score, rating) = computePlacementScore(rsrp, rsrq, sinr)
+        val neighbors = if (isNrPrimary) (nrCells.size - (if (servingNr != null) 1 else 0)).coerceAtLeast(0)
+            else (lteCells.size - (if (servingLte != null) 1 else 0)).coerceAtLeast(0)
+
+        return LiveSignalReport(
+            timestampMs = nowMs,
+            simSlot = simSlot,
+            operator = op,
+            plmn = plmnProp,
+            rat = ratDisplay,
+            isNr = isNrPrimary,
+            isNrSa = isNrSa,
+            band = band,
+            arfcn = arfcn,
+            frequencyMhz = freqMhz,
+            bandwidthMhz = bwMhz,
+            pci = pci,
+            rsrp = rsrp,
+            rsrq = rsrq,
+            sinr = sinr,
+            rssi = rssi,
+            cqi = cqi,
+            ta = ta,
+            level = level,
+            source = source,
+            score = score,
+            rating = rating,
+            dumpLatencyMs = elapsedMs,
+            neighborCount = neighbors
         )
     }
 

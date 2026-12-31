@@ -1,9 +1,12 @@
 package com.galaxynetmaster.ui.screens
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -12,14 +15,24 @@ import androidx.compose.material.icons.filled.CellTower
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.Memory
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.SignalCellularAlt
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -56,6 +69,50 @@ private data class ModemScreenSnapshot(
     val diagnostics: Map<String, String>
 )
 
+private data class MetricStats(
+    val min: Int = Int.MAX_VALUE,
+    val max: Int = Int.MIN_VALUE,
+    val sum: Long = 0L,
+    val count: Int = 0
+) {
+    fun record(v: Int, validRange: IntRange): MetricStats =
+        if (v in validRange) copy(
+            min = minOf(min, v),
+            max = maxOf(max, v),
+            sum = sum + v,
+            count = count + 1
+        ) else this
+
+    val avg: Int? get() = if (count > 0) (sum / count).toInt() else null
+    val hasData: Boolean get() = count > 0
+}
+
+private data class SlotHistory(
+    val samples: List<LiveSignalReport> = emptyList(),
+    val best: LiveSignalReport? = null,
+    val rsrpStats: MetricStats = MetricStats(),
+    val rsrqStats: MetricStats = MetricStats(),
+    val sinrStats: MetricStats = MetricStats(),
+    val rssiStats: MetricStats = MetricStats(),
+    val sampleCount: Long = 0L
+) {
+    fun push(r: LiveSignalReport): SlotHistory {
+        val nextSamples = (samples + r).takeLast(60) // 30s at 2 Hz
+        val nextBest = if (best == null || r.score > best.score ||
+            (r.score == best.score && r.sinr > best.sinr)
+        ) r else best
+        return copy(
+            samples = nextSamples,
+            best = nextBest,
+            rsrpStats = rsrpStats.record(r.rsrp, -156..-31),
+            rsrqStats = rsrqStats.record(r.rsrq, -43..-1),
+            sinrStats = sinrStats.record(r.sinr, -30..50),
+            rssiStats = rssiStats.record(r.rssi, -125..-30),
+            sampleCount = sampleCount + 1L
+        )
+    }
+}
+
 private data class SignalReading(
     val label: String,
     val value: Int,
@@ -79,6 +136,10 @@ fun ModemStatusScreen() {
     var isControlBusy by remember { mutableStateOf(false) }
     var isRestartingRil by remember { mutableStateOf(false) }
     var lastUpdatedMillis by remember { mutableStateOf(0L) }
+    var liveEnabled by remember { mutableStateOf(true) }
+    var dualLive by remember { mutableStateOf<Pair<LiveSignalReport, LiveSignalReport>?>(null) }
+    var history0 by remember { mutableStateOf(SlotHistory()) }
+    var history1 by remember { mutableStateOf(SlotHistory()) }
     val coroutineScope = rememberCoroutineScope()
     val refreshMutex = remember { Mutex() }
 
@@ -114,6 +175,27 @@ fun ModemStatusScreen() {
         while (true) {
             delay(30_000)
             refreshTelemetry(simSlot)
+        }
+    }
+
+    // 2 Hz (500 ms) live dual-SIM signal finder; automatically stops when app is backgrounded or screen off
+    LifecycleAwareEffect(liveEnabled, selectedPage) {
+        if (!liveEnabled || selectedPage != 0) return@LifecycleAwareEffect
+        while (true) {
+            val tickStart = System.currentTimeMillis()
+            try {
+                val pair = ModemManager.getDualLiveSignalReports()
+                dualLive = pair
+                history0 = history0.push(pair.first)
+                history1 = history1.push(pair.second)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // Keep last valid sample on transient shell timeout
+            }
+            val spent = System.currentTimeMillis() - tickStart
+            val waitMs = (500L - spent).coerceAtLeast(100L)
+            delay(waitMs)
         }
     }
 
@@ -341,7 +423,7 @@ fun ModemStatusScreen() {
             }
         }
 
-        val pageNames = listOf("Overview", "Cells", "Diagnostics", "Controls")
+        val pageNames = listOf("Live Signal", "Overview", "Cells", "Diagnostics", "Controls")
         TabRow(
             selectedTabIndex = selectedPage,
             containerColor = DarkCard,
@@ -351,13 +433,33 @@ fun ModemStatusScreen() {
                 Tab(
                     selected = selectedPage == index,
                     onClick = { selectedPage = index },
-                    text = { Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                    text = { Text(label, maxLines = 1, fontSize = 11.5.sp, overflow = TextOverflow.Ellipsis) }
                 )
             }
         }
 
         Box(modifier = Modifier.fillMaxSize().weight(1f)) {
-            if (current == null && isRefreshing) {
+            if (selectedPage == 0) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .verticalScroll(rememberScrollState())
+                        .padding(top = 8.dp, bottom = 16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    LiveSignalFinderPage(
+                        simSlot = simSlot,
+                        onSelectSlot = { simSlot = it },
+                        dualLive = dualLive,
+                        history = if (simSlot == 1) history1 else history0,
+                        liveEnabled = liveEnabled,
+                        onToggleLive = { liveEnabled = !liveEnabled },
+                        onResetPeak = {
+                            if (simSlot == 1) history1 = SlotHistory() else history0 = SlotHistory()
+                        }
+                    )
+                }
+            } else if (current == null && isRefreshing) {
                 LoadingBox()
             } else if (current == null) {
                 Text(
@@ -375,9 +477,9 @@ fun ModemStatusScreen() {
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     when (selectedPage) {
-                        0 -> OverviewPage(current)
-                        1 -> CellsPage(current)
-                        2 -> DiagnosticsPage(current)
+                        1 -> OverviewPage(current)
+                        2 -> CellsPage(current)
+                        3 -> DiagnosticsPage(current)
                         else -> ControlsPage(
                             snapshot = current,
                             isBusy = isControlBusy || isRestartingRil,
@@ -410,6 +512,495 @@ fun ModemStatusScreen() {
             }
         }
     }
+}
+
+@Composable
+private fun LiveSignalFinderPage(
+    simSlot: Int,
+    onSelectSlot: (Int) -> Unit,
+    dualLive: Pair<LiveSignalReport, LiveSignalReport>?,
+    history: SlotHistory,
+    liveEnabled: Boolean,
+    onToggleLive: () -> Unit,
+    onResetPeak: () -> Unit
+) {
+    val active = if (simSlot == 1) dualLive?.second else dualLive?.first
+    val s0 = dualLive?.first
+    val s1 = dualLive?.second
+
+    // Live 2 Hz control bar
+    SectionCard(
+        title = "Live Signal Finder (2×/sec)",
+        icon = Icons.Filled.SignalCellularAlt,
+        subtitle = if (active != null) {
+            "Sample #${history.sampleCount} · ${active.dumpLatencyMs} ms read · ${active.source}"
+        } else {
+            "Starting 500 ms telephony monitor…"
+        },
+        badge = {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Box(
+                    modifier = Modifier
+                        .size(9.dp)
+                        .clip(CircleShape)
+                        .background(if (liveEnabled) Success else Warning)
+                )
+                Text(
+                    if (liveEnabled) "LIVE 2 Hz" else "PAUSED",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = if (liveEnabled) Success else Warning
+                )
+            }
+        }
+    ) {
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(
+                onClick = onToggleLive,
+                modifier = Modifier.weight(1f),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = if (liveEnabled) Warning.copy(alpha = 0.2f) else Success.copy(alpha = 0.2f),
+                    contentColor = if (liveEnabled) Warning else Success
+                ),
+                border = BorderStroke(1.dp, if (liveEnabled) Warning.copy(alpha = 0.5f) else Success.copy(alpha = 0.5f)),
+                shape = RoundedCornerShape(8.dp),
+                contentPadding = PaddingValues(vertical = 8.dp)
+            ) {
+                Icon(if (liveEnabled) Icons.Filled.Pause else Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(if (liveEnabled) "Pause Live" else "Resume 2 Hz", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+            }
+            OutlinedButton(
+                onClick = onResetPeak,
+                modifier = Modifier.weight(1f),
+                shape = RoundedCornerShape(8.dp),
+                contentPadding = PaddingValues(vertical = 8.dp)
+            ) {
+                Icon(Icons.Filled.RestartAlt, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("Reset Peak", fontSize = 12.sp)
+            }
+        }
+
+        // Compact Dual-SIM side-by-side comparison (from the same single 26 ms poll!)
+        Spacer(Modifier.height(10.dp))
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            DualSimMiniCard(
+                label = "SIM 1",
+                report = s0,
+                selected = simSlot == 0,
+                onClick = { onSelectSlot(0) },
+                modifier = Modifier.weight(1f)
+            )
+            DualSimMiniCard(
+                label = "SIM 2",
+                report = s1,
+                selected = simSlot == 1,
+                onClick = { onSelectSlot(1) },
+                modifier = Modifier.weight(1f)
+            )
+        }
+    }
+
+    if (active == null) {
+        LoadingBox()
+        return
+    }
+
+    // Placement Score + Peak Hold Card
+    val scoreColor = scoreToColor(active.score)
+    val best = history.best
+    val deltaBest = best?.let { active.score - it.score } ?: 0
+    SectionCard(
+        title = "Placement Score · SIM ${simSlot + 1} (${active.operator.ifBlank { "Carrier" }})",
+        icon = Icons.Filled.CellTower,
+        subtitle = "${active.rat}${if (active.band.isNotBlank()) " · Band ${active.band}" else ""}${if (active.bandwidthMhz > 0) " · ${active.bandwidthMhz} MHz" else ""}",
+        badge = { StatusPill(active.rating.uppercase(Locale.ROOT), active.score > 0, activeColor = scoreColor) }
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column {
+                Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        "${active.score}",
+                        fontSize = 38.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        fontFamily = FontFamily.Monospace,
+                        color = scoreColor
+                    )
+                    Text(
+                        "/ 100",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = TextSecondary,
+                        modifier = Modifier.padding(bottom = 6.dp)
+                    )
+                }
+                Text(
+                    "Weighted: 45% SINR · 35% RSRP · 20% RSRQ",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TextTertiary
+                )
+            }
+            if (best != null) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = DarkPanel,
+                    border = BorderStroke(1.dp, if (deltaBest >= -2) Success.copy(alpha = 0.6f) else DarkCardBorder)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        horizontalAlignment = Alignment.End
+                    ) {
+                        Text("BEST SPOT", style = MaterialTheme.typography.labelSmall, fontSize = 9.sp, color = AccentCyan, fontWeight = FontWeight.Bold)
+                        Text(
+                            "${best.score}/100",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold,
+                            color = scoreToColor(best.score)
+                        )
+                        Text(
+                            when {
+                                deltaBest >= 0 -> "AT BEST"
+                                deltaBest >= -3 -> "$deltaBest pts (near best)"
+                                else -> "$deltaBest pts vs best"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            fontSize = 10.sp,
+                            color = if (deltaBest >= -3) Success else Warning
+                        )
+                    }
+                }
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+        LinearProgressIndicator(
+            progress = (active.score / 100f).coerceIn(0f, 1f),
+            modifier = Modifier.fillMaxWidth().height(7.dp).clip(RoundedCornerShape(4.dp)),
+            color = scoreColor,
+            trackColor = DarkInputBg
+        )
+        Spacer(Modifier.height(8.dp))
+        val freqStr = ModemManager.formatFreqMhz(active.frequencyMhz)
+        val taDist = if (active.ta in 0..1282) "~${active.ta * 78} m (TA ${active.ta})" else "N/A"
+        Text(
+            "PCI: ${active.pci.ifBlank { "?" }}  ·  ARFCN: ${if (active.arfcn > 0) active.arfcn else "?"}" +
+                (if (freqStr.isNotBlank()) " ($freqStr)" else "") +
+                "  ·  Level: ${active.level}/4",
+            style = MaterialTheme.typography.labelSmall,
+            fontFamily = FontFamily.Monospace,
+            color = TextSecondary
+        )
+        Text(
+            "Est. Distance: $taDist  ·  CQI: ${if (active.cqi in 0..15) active.cqi else "N/A"}  ·  Neighbors: ${active.neighborCount}",
+            style = MaterialTheme.typography.labelSmall,
+            fontFamily = FontFamily.Monospace,
+            color = TextTertiary
+        )
+        if (best != null) {
+            Spacer(Modifier.height(4.dp))
+            Text(
+                "Best recorded at ${SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(best.timestampMs))}: " +
+                    "RSRP ${fmtMetric(best.rsrp, "dBm")} · SINR ${fmtMetric(best.sinr, "dB")} · RSRQ ${fmtMetric(best.rsrq, "dB")}" +
+                    (if (best.band.isNotBlank()) " · ${best.band}" else ""),
+                style = MaterialTheme.typography.labelSmall,
+                color = AccentCyan.copy(alpha = 0.85f)
+            )
+        }
+    }
+
+    // 30-second live trend graph
+    SectionCard(
+        title = "Live 30s Signal Trend (60 samples @ 2 Hz)",
+        icon = Icons.Filled.Layers,
+        subtitle = "Cyan = RSRP (-120..-65 dBm) · Green = SINR (-5..30 dB) · Dashed = Best Score"
+    ) {
+        SignalSparkline(samples = history.samples, bestScore = best?.score ?: 0)
+    }
+
+    // 4 Detailed Metric Cards with always-visible explanations & target ranges
+    DetailedSignalMetricCard(
+        title = if (active.isNr) "SS-RSRP (Signal Strength)" else "RSRP (Signal Strength)",
+        value = active.rsrp,
+        unit = "dBm",
+        minVal = -130,
+        maxVal = -65,
+        stats = history.rsrpStats,
+        quality = classifyRsrp(active.rsrp),
+        whatFor = "Measures raw power received from the cell tower's reference signal. Best metric for checking wall, glass, roof, or window blockage when choosing where to place the phone.",
+        ranges = "Excellent: > -80 dBm   ·   Good: -80 to -90   ·   Fair: -90 to -100   ·   Poor: < -100"
+    )
+
+    DetailedSignalMetricCard(
+        title = if (active.isNr) "SS-SINR (Clarity & Speed)" else "SINR / RSSNR (Clarity & Speed)",
+        value = active.sinr,
+        unit = "dB",
+        minVal = -10,
+        maxVal = 30,
+        stats = history.sinrStats,
+        quality = classifySinr(active.sinr),
+        whatFor = "Signal-to-Interference-and-Noise Ratio. This is the #1 driver of download/upload speed, lowest ping, and zero packet loss. Optimize SINR first when fixing the phone's permanent spot.",
+        ranges = "Excellent: > 20 dB   ·   Good: 13 to 20   ·   Fair: 0 to 13   ·   Poor: < 0"
+    )
+
+    DetailedSignalMetricCard(
+        title = if (active.isNr) "SS-RSRQ (Quality & Load)" else "RSRQ (Quality & Load)",
+        value = active.rsrq,
+        unit = "dB",
+        minVal = -22,
+        maxVal = -3,
+        stats = history.rsrqStats,
+        quality = classifyRsrq(active.rsrq),
+        whatFor = "Reference-Signal Received Quality reflects both tower congestion and nearby interference. Rotating the phone slightly often improves RSRQ even when RSRP stays identical.",
+        ranges = "Excellent: > -10 dB   ·   Good: -10 to -15   ·   Fair: -15 to -20   ·   Poor: < -20"
+    )
+
+    DetailedSignalMetricCard(
+        title = "RSSI (Total Channel Power)",
+        value = active.rssi,
+        unit = "dBm",
+        minVal = -115,
+        maxVal = -50,
+        stats = history.rssiStats,
+        quality = classifyRssi(active.rssi, active.isNrSa),
+        whatFor = if (active.isNrSa) {
+            "Total wideband radio power (desired signal + noise + interference). Android does not report RSSI separately on standalone 5G NR SA — use SS-RSRP & SS-SINR above to find the best spot."
+        } else {
+            "Total wideband power received across the entire channel (tower signal + noise + interference). If RSSI looks strong but RSRP/RSRQ are weak, interference or congestion is nearby."
+        },
+        ranges = "LTE Excellent: > -65 dBm   ·   Good: -65 to -75   ·   Fair: -75 to -85   ·   Poor: < -85"
+    )
+
+    // Quick placement guide
+    SectionCard(
+        title = "Best Location Placement Guide",
+        icon = Icons.Filled.Info,
+        subtitle = "Step-by-step for finding the permanent spot"
+    ) {
+        Text(
+            "1. Watch Placement Score & SINR first — a spot with RSRP -88 / SINR +22 dB will be much faster than RSRP -78 / SINR +6 dB.\n" +
+                "2. Hold the phone still for 5–10 seconds at each spot (window sill, upper shelf, near balcony) so the 30 s graph settles.\n" +
+                "3. Rotate the phone 45°–90°: internal antennas are directional and small angle changes often jump SINR by +4 to +8 dB.\n" +
+                "4. Keep away from metal grills, monitors, thick concrete pillars, and Wi-Fi routers (which raise noise and hurt SINR).\n" +
+                "5. Check both SIM 1 & SIM 2 cards at the top if you want one spot that works well on both carriers.",
+            style = MaterialTheme.typography.bodySmall,
+            color = TextSecondary,
+            lineHeight = 18.sp
+        )
+    }
+}
+
+@Composable
+private fun DualSimMiniCard(
+    label: String,
+    report: LiveSignalReport?,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val sc = report?.score ?: 0
+    val accent = if (report != null) scoreToColor(sc) else TextTertiary
+    Surface(
+        modifier = modifier.clickable(onClick = onClick),
+        shape = RoundedCornerShape(10.dp),
+        color = if (selected) accent.copy(alpha = 0.12f) else DarkPanel,
+        border = BorderStroke(if (selected) 1.5.dp else 1.dp, if (selected) accent else DarkCardBorder)
+    ) {
+        Column(modifier = Modifier.padding(9.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    "$label · ${report?.operator?.take(10)?.ifBlank { "—" } ?: "…"}",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = if (selected) TextPrimary else TextSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    if (report != null) "$sc" else "—",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = accent
+                )
+            }
+            Text(
+                report?.let { "${it.rat}${if (it.band.isNotBlank()) " ${it.band}" else ""}" } ?: "Reading…",
+                style = MaterialTheme.typography.labelSmall,
+                fontSize = 10.sp,
+                color = if (report?.isNr == true) AccentCyan else TextTertiary,
+                maxLines = 1
+            )
+            Text(
+                report?.let { "RSRP ${fmtMetric(it.rsrp, "")} · SINR ${fmtMetric(it.sinr, "")}" } ?: "—",
+                style = MaterialTheme.typography.labelSmall,
+                fontSize = 9.5.sp,
+                fontFamily = FontFamily.Monospace,
+                color = TextSecondary,
+                maxLines = 1
+            )
+        }
+    }
+}
+
+@Composable
+private fun DetailedSignalMetricCard(
+    title: String,
+    value: Int,
+    unit: String,
+    minVal: Int,
+    maxVal: Int,
+    stats: MetricStats,
+    quality: Pair<String, Color>,
+    whatFor: String,
+    ranges: String
+) {
+    val valid = value in minVal..maxVal || (unit == "dBm" && value in -156..-30) || (unit == "dB" && value in -43..50)
+    val progress = if (valid) ((value - minVal).toFloat() / (maxVal - minVal).toFloat()).coerceIn(0f, 1f) else 0f
+    val (qLabel, qColor) = quality
+
+    SectionCard(
+        title = title,
+        icon = Icons.Filled.SignalCellularAlt,
+        badge = { StatusPill(qLabel.uppercase(Locale.ROOT), valid, activeColor = qColor) }
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.Bottom
+        ) {
+            Text(
+                if (valid) "$value $unit" else "Not reported",
+                fontSize = 24.sp,
+                fontWeight = FontWeight.Bold,
+                fontFamily = FontFamily.Monospace,
+                color = if (valid) qColor else TextTertiary
+            )
+            if (stats.hasData) {
+                Text(
+                    "MIN ${stats.min} · AVG ${stats.avg} · BEST ${stats.max}",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = TextSecondary
+                )
+            }
+        }
+        Spacer(Modifier.height(6.dp))
+        LinearProgressIndicator(
+            progress = progress,
+            modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp)),
+            color = if (valid) qColor else DarkCardBorder,
+            trackColor = DarkInputBg
+        )
+        Spacer(Modifier.height(8.dp))
+        Text(whatFor, style = MaterialTheme.typography.bodySmall, color = TextSecondary, lineHeight = 16.sp)
+        Spacer(Modifier.height(4.dp))
+        Text(ranges, style = MaterialTheme.typography.labelSmall, fontSize = 10.sp, color = TextTertiary, fontFamily = FontFamily.Monospace)
+    }
+}
+
+@Composable
+private fun SignalSparkline(samples: List<LiveSignalReport>, bestScore: Int) {
+    Canvas(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(110.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(DarkInputBg)
+            .padding(vertical = 8.dp, horizontal = 4.dp)
+    ) {
+        val w = size.width
+        val h = size.height
+        // Subtle horizontal grid lines
+        for (i in 1..3) {
+            val y = h * i / 4f
+            drawLine(DarkCardBorder.copy(alpha = 0.4f), Offset(0f, y), Offset(w, y), strokeWidth = 1f)
+        }
+        // Dashed best-score line
+        if (bestScore > 0) {
+            val by = h - (bestScore.coerceIn(0, 100) / 100f) * h
+            drawLine(
+                color = Warning.copy(alpha = 0.65f),
+                start = Offset(0f, by),
+                end = Offset(w, by),
+                strokeWidth = 1.5f,
+                pathEffect = PathEffect.dashPathEffect(floatArrayOf(8f, 6f))
+            )
+        }
+        if (samples.size < 2) return@Canvas
+        val step = w / (60 - 1).toFloat()
+        val startIdx = (60 - samples.size).coerceAtLeast(0)
+
+        fun drawSeries(values: List<Int>, minV: Float, maxV: Float, color: Color) {
+            val path = Path()
+            var started = false
+            values.forEachIndexed { idx, v ->
+                if (v < -500) {
+                    started = false
+                    return@forEachIndexed
+                }
+                val x = (startIdx + idx) * step
+                val norm = ((v - minV) / (maxV - minV)).coerceIn(0f, 1f)
+                val y = h - norm * h
+                if (!started) {
+                    path.moveTo(x, y); started = true
+                } else {
+                    path.lineTo(x, y)
+                }
+            }
+            drawPath(path, color = color, style = Stroke(width = 3.5f, cap = StrokeCap.Round, join = StrokeJoin.Round))
+        }
+
+        drawSeries(samples.map { it.rsrp }, -120f, -65f, AccentCyan)
+        drawSeries(samples.map { it.sinr }, -5f, 30f, Success)
+    }
+}
+
+private fun fmtMetric(v: Int, unit: String): String =
+    if (v <= -500) "N/A" else if (unit.isBlank()) "$v" else "$v $unit"
+
+private fun scoreToColor(score: Int): Color = when {
+    score >= 80 -> Success
+    score >= 60 -> AccentCyan
+    score >= 40 -> Warning
+    score > 0 -> ErrorColor
+    else -> TextTertiary
+}
+
+private fun classifyRsrp(v: Int): Pair<String, Color> = when {
+    v !in -156..-31 -> "N/A" to TextTertiary
+    v >= -80 -> "Excellent" to Success
+    v >= -90 -> "Good" to AccentCyan
+    v >= -100 -> "Fair" to Warning
+    else -> "Poor" to ErrorColor
+}
+
+private fun classifySinr(v: Int): Pair<String, Color> = when {
+    v !in -30..50 -> "N/A" to TextTertiary
+    v >= 20 -> "Excellent" to Success
+    v >= 13 -> "Good" to AccentCyan
+    v >= 0 -> "Fair" to Warning
+    else -> "Poor" to ErrorColor
+}
+
+private fun classifyRsrq(v: Int): Pair<String, Color> = when {
+    v !in -43..-1 -> "N/A" to TextTertiary
+    v >= -10 -> "Excellent" to Success
+    v >= -15 -> "Good" to AccentCyan
+    v >= -20 -> "Fair" to Warning
+    else -> "Poor" to ErrorColor
+}
+
+private fun classifyRssi(v: Int, isNrSa: Boolean): Pair<String, Color> = when {
+    v !in -125..-30 -> (if (isNrSa) "NR SA N/A" else "N/A") to TextTertiary
+    v >= -65 -> "Excellent" to Success
+    v >= -75 -> "Good" to AccentCyan
+    v >= -85 -> "Fair" to Warning
+    else -> "Poor" to ErrorColor
 }
 
 @Composable
