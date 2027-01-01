@@ -2,19 +2,21 @@ package com.galaxynetmaster.ui.screens
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.BugReport
 import androidx.compose.material.icons.filled.CellTower
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.Memory
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
@@ -25,6 +27,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
@@ -33,23 +36,23 @@ import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.role
-import androidx.compose.ui.semantics.semantics
 import com.galaxynetmaster.*
+import com.galaxynetmaster.ui.LifecycleAwareEffect
 import com.galaxynetmaster.ui.components.FeedbackCard
 import com.galaxynetmaster.ui.components.LoadingBox
 import com.galaxynetmaster.ui.components.SectionCard
 import com.galaxynetmaster.ui.components.SignalBar
 import com.galaxynetmaster.ui.components.StatusPill
-import com.galaxynetmaster.ui.LifecycleAwareEffect
 import com.galaxynetmaster.ui.theme.*
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -149,6 +152,7 @@ private data class SignalReading(
     val unit: String = "dBm"
 )
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun ModemStatusScreen() {
     var simSlot by remember { mutableIntStateOf(0) }
@@ -238,7 +242,8 @@ fun ModemStatusScreen() {
             },
             confirmButton = {
                 TextButton(onClick = { helpDialogVisible = false }) { Text("Got it") }
-            }
+            },
+            containerColor = DarkCard
         )
     }
 
@@ -280,200 +285,346 @@ fun ModemStatusScreen() {
             },
             dismissButton = {
                 TextButton(onClick = { restartDialogVisible = false }) { Text("Cancel") }
-            }
+            },
+            containerColor = DarkCard
         )
     }
 
     val current = snapshot
     val activeRat = current?.let { currentRat(it) } ?: "Not reported"
-    val subtitle = current?.let {
+    val ratColor = when {
+        activeRat.contains("NR", true) || activeRat.contains("5G", true) -> AccentCyan
+        activeRat.contains("LTE", true) -> AccentBlue
+        activeRat.contains("WCDMA", true) || activeRat.contains("3G", true) -> Warning
+        else -> TextSecondary
+    }
+    val operatorLine = current?.let {
         listOfNotNull(
             it.device.operator.takeIf(String::isNotBlank),
-            it.device.plmn.takeIf(String::isNotBlank),
-            currentRat(it).takeIf { rat -> rat != "Not reported" }
-        ).joinToString(" • ").ifBlank { "Waiting for telephony status" }
-    } ?: "Reading Android telephony and modem state"
+            it.device.plmn.takeIf(String::isNotBlank)
+        ).joinToString(" • ").ifBlank { "Waiting for carrier" }
+    } ?: "Reading telephony state…"
+    val updatedText = if (lastUpdatedMillis > 0L) {
+        "Updated ${SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(lastUpdatedMillis))}${if (isRefreshing) " · syncing" else ""}"
+    } else if (isRefreshing) {
+        "Syncing modem telemetry…"
+    } else {
+        "No successful read yet"
+    }
+    val pageNames = listOf("Live", "Overview", "Cells", "Diag", "Controls")
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(horizontal = 12.dp, vertical = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp)
+    // Single full-screen scrollable container: hero card scrolls away cleanly for maximum reading room,
+    // while only the compact tab strip sticks to the top for instant tab switching.
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 10.dp, bottom = 28.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        SectionCard(
-            title = "Modem Status",
-            icon = Icons.Filled.CellTower,
-            subtitle = subtitle,
-            badge = {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(onClick = { helpDialogVisible = true }) {
-                        Icon(Icons.Filled.Info, contentDescription = "Telemetry information", tint = TextSecondary)
-                    }
-                    IconButton(
-                        enabled = !isRefreshing,
-                        onClick = { coroutineScope.launch { refreshTelemetry() } }
-                    ) {
-                        if (isRefreshing) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(18.dp),
-                                strokeWidth = 2.dp,
-                                color = AccentBlue
-                            )
-                        } else {
-                            Icon(Icons.Filled.Refresh, contentDescription = "Refresh modem status", tint = AccentBlue)
-                        }
-                    }
-                }
-            }
-        ) {
-            Row(
+        // ── 1. Compact, Spacious Modem Status Hero Card (scrolls away cleanly!) ──
+        item(key = "hero_card") {
+            Card(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = DarkCard),
+                border = BorderStroke(1.dp, ratColor.copy(alpha = 0.35f))
             ) {
-                Text("Data network", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
-                Text(
-                    activeRat,
-                    style = MaterialTheme.typography.labelMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    color = if (activeRat.contains("NR", true)) AccentCyan else TextPrimary,
-                    fontFamily = FontFamily.Monospace
-                )
-            }
-            Spacer(Modifier.height(3.dp))
-            Text(
-                if (lastUpdatedMillis > 0L) {
-                    "Updated ${SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(lastUpdatedMillis))}${if (isRefreshing) " • refreshing" else ""}"
-                } else if (isRefreshing) {
-                    "Reading modem telemetry…"
-                } else {
-                    "No successful read yet"
-                },
-                style = MaterialTheme.typography.labelSmall,
-                color = TextSecondary
-            )
-            Spacer(Modifier.height(6.dp))
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                FilterChip(
-                    selected = simSlot == 0,
-                    onClick = { simSlot = 0; smRfSnapshot = null },
-                    label = { Text("SIM 1 (slot 0)") },
-                    modifier = Modifier.weight(1f)
-                )
-                FilterChip(
-                    selected = simSlot == 1,
-                    onClick = { simSlot = 1; smRfSnapshot = null },
-                    label = { Text("SIM 2 (slot 1)") },
-                    modifier = Modifier.weight(1f)
-                )
-            }
-            Spacer(Modifier.height(4.dp))
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                OutlinedButton(
-                    enabled = !isReadingRf,
-                    onClick = {
-                        coroutineScope.launch {
-                            isReadingRf = true
-                            val snap = ModemManager.getServiceModeRfSnapshot(simSlot)
-                            smRfSnapshot = snap
-                            actionMessage = if (snap.success) {
-                                "✓ Read live *#0011# RF snapshot for SIM ${simSlot + 1}: ${if (snap.band.isNotBlank()) "Band ${snap.band}" else "OK"} ${if (snap.bandwidthMhz.isNotBlank()) "(${snap.bandwidthMhz} MHz)" else ""}"
-                            } else {
-                                "⚠ ${snap.error}"
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    // Header row: icon + carrier/RAT + compact actions
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(
+                            modifier = Modifier.weight(1f),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = ratColor.copy(alpha = 0.14f),
+                                border = BorderStroke(1.dp, ratColor.copy(alpha = 0.35f)),
+                                modifier = Modifier.size(38.dp)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        Icons.Filled.CellTower,
+                                        contentDescription = null,
+                                        tint = ratColor,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
                             }
-                            isReadingRf = false
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text(
+                                        "Modem Status",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = FontWeight.Bold,
+                                        color = TextPrimary,
+                                        maxLines = 1
+                                    )
+                                    Surface(
+                                        shape = RoundedCornerShape(6.dp),
+                                        color = ratColor.copy(alpha = 0.16f),
+                                        border = BorderStroke(1.dp, ratColor.copy(alpha = 0.45f))
+                                    ) {
+                                        Text(
+                                            activeRat,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.Bold,
+                                            fontFamily = FontFamily.Monospace,
+                                            fontSize = 10.sp,
+                                            color = ratColor,
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                            maxLines = 1
+                                        )
+                                    }
+                                }
+                                Text(
+                                    "$operatorLine  ·  $updatedText",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = TextSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                         }
-                    },
-                    modifier = Modifier.weight(1f),
-                    shape = RoundedCornerShape(8.dp),
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
-                ) {
-                    Text(if (isReadingRf) "Reading *#0011#..." else "Read *#0011# RF/CA", fontSize = 11.sp)
-                }
-                OutlinedButton(
-                    onClick = { coroutineScope.launch { BandLockManager.openServiceModeRfInfo() } },
-                    modifier = Modifier.weight(0.75f),
-                    shape = RoundedCornerShape(8.dp),
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
-                ) {
-                    Text("Open *#0011#", fontSize = 11.sp)
-                }
-            }
-            smRfSnapshot?.takeIf { it.success }?.let { rf ->
-                Spacer(Modifier.height(6.dp))
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(8.dp),
-                    color = DarkPanel,
-                    border = BorderStroke(1.dp, AccentCyan.copy(alpha = 0.35f))
-                ) {
-                    Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text("Live *#0011# Modem RF (SIM ${rf.simSlot + 1})", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold, color = AccentCyan)
-                        if (rf.band.isNotBlank() || rf.arfcn.isNotBlank()) {
-                            val freq = rf.arfcn.toIntOrNull()?.let { a ->
-                                val f = if (a >= 100_000) ModemManager.nrArfcnToFreqMhz(a) else ModemManager.lteEarfcnToFreqMhz(a)
-                                ModemManager.formatFreqMhz(f)
-                            }.orEmpty()
-                            Text("Band: ${rf.band.ifBlank { "?" }}  ARFCN: ${rf.arfcn} ${if (freq.isNotBlank()) "($freq)" else ""}  PCI: ${rf.pci}  BW: ${rf.bandwidthMhz} MHz", style = MaterialTheme.typography.labelSmall, fontFamily = FontFamily.Monospace, color = TextPrimary)
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            IconButton(
+                                onClick = { helpDialogVisible = true },
+                                modifier = Modifier.size(34.dp)
+                            ) {
+                                Icon(
+                                    Icons.Filled.Info,
+                                    contentDescription = "Telemetry information",
+                                    tint = TextSecondary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                            IconButton(
+                                enabled = !isRefreshing,
+                                onClick = { coroutineScope.launch { refreshTelemetry() } },
+                                modifier = Modifier.size(34.dp)
+                            ) {
+                                if (isRefreshing) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(16.dp),
+                                        strokeWidth = 2.dp,
+                                        color = AccentBlue
+                                    )
+                                } else {
+                                    Icon(
+                                        Icons.Filled.Refresh,
+                                        contentDescription = "Refresh modem status",
+                                        tint = AccentBlue,
+                                        modifier = Modifier.size(19.dp)
+                                    )
+                                }
+                            }
                         }
-                        if (rf.scsKhz.isNotBlank() || rf.bwpId.isNotBlank() || rf.ssbId.isNotBlank()) {
-                            Text("SCS: ${rf.scsKhz}  BWP: ${rf.bwpId}  SSB: ${rf.ssbId}  RRC: ${rf.rrcState}", style = MaterialTheme.typography.labelSmall, fontFamily = FontFamily.Monospace, color = TextSecondary)
+                    }
+
+                    // Compact SIM 1 / SIM 2 segmented switcher
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(DarkPanel)
+                            .padding(3.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        listOf(0 to "SIM 1 (slot 0)", 1 to "SIM 2 (slot 1)").forEach { (slot, label) ->
+                            val active = simSlot == slot
+                            Surface(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(34.dp)
+                                    .clickable { simSlot = slot; smRfSnapshot = null },
+                                shape = RoundedCornerShape(8.dp),
+                                color = if (active) AccentCyan.copy(alpha = 0.18f) else Color.Transparent,
+                                border = if (active) BorderStroke(1.dp, AccentCyan.copy(alpha = 0.55f)) else null
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Text(
+                                        label,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                                        color = if (active) AccentCyan else TextSecondary,
+                                        maxLines = 1
+                                    )
+                                }
+                            }
                         }
-                        if (rf.rsrp.isNotBlank() || rf.sinr.isNotBlank()) {
-                            Text("RSRP: ${rf.rsrp} dBm  RSRQ: ${rf.rsrq} dB  SINR: ${rf.sinr} dB  RSSI: ${rf.rssi}", style = MaterialTheme.typography.labelSmall, fontFamily = FontFamily.Monospace, color = TextPrimary)
+                    }
+
+                    // Action strip: Read & Open *#0011#
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(
+                            enabled = !isReadingRf,
+                            onClick = {
+                                coroutineScope.launch {
+                                    isReadingRf = true
+                                    val snap = ModemManager.getServiceModeRfSnapshot(simSlot)
+                                    smRfSnapshot = snap
+                                    actionMessage = if (snap.success) {
+                                        "Read live *#0011# RF snapshot for SIM ${simSlot + 1}: ${if (snap.band.isNotBlank()) "Band ${snap.band}" else "OK"} ${if (snap.bandwidthMhz.isNotBlank()) "(${snap.bandwidthMhz} MHz)" else ""}"
+                                    } else {
+                                        snap.error
+                                    }
+                                    isReadingRf = false
+                                }
+                            },
+                            modifier = Modifier.weight(1.25f).height(38.dp),
+                            shape = RoundedCornerShape(10.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = AccentCyan.copy(alpha = 0.18f),
+                                contentColor = AccentCyan
+                            ),
+                            border = BorderStroke(1.dp, AccentCyan.copy(alpha = 0.45f)),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp)
+                        ) {
+                            if (isReadingRf) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(14.dp),
+                                    strokeWidth = 2.dp,
+                                    color = AccentCyan
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text("Reading *#0011#…", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                            } else {
+                                Icon(Icons.Filled.SignalCellularAlt, contentDescription = null, modifier = Modifier.size(15.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Read *#0011# RF/CA", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                            }
                         }
-                        if (rf.ri.isNotBlank() || rf.cqi.isNotBlank() || rf.layers.isNotBlank()) {
-                            Text("RI: ${rf.ri}  CQI: ${rf.cqi}  Layers: ${rf.layers}  BLER: ${rf.dlBler}%  TX: ${rf.txPower} dBm", style = MaterialTheme.typography.labelSmall, fontFamily = FontFamily.Monospace, color = TextSecondary)
+                        OutlinedButton(
+                            onClick = { coroutineScope.launch { BandLockManager.openServiceModeRfInfo() } },
+                            modifier = Modifier.weight(0.85f).height(38.dp),
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, DarkCardBorder),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp)
+                        ) {
+                            Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = null, modifier = Modifier.size(14.dp), tint = TextSecondary)
+                            Spacer(Modifier.width(5.dp))
+                            Text("Open *#0011#", fontSize = 11.5.sp, color = TextPrimary, maxLines = 1)
                         }
-                        if (rf.mcsDl.isNotBlank() || rf.mcsUl.isNotBlank()) {
-                            Text("DL MCS: ${rf.mcsDl} | UL MCS: ${rf.mcsUl}", style = MaterialTheme.typography.labelSmall, fontFamily = FontFamily.Monospace, color = TextSecondary)
+                    }
+
+                    // Action feedback & refresh warnings (dismissible!)
+                    if (actionMessage.isNotBlank()) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Box(modifier = Modifier.weight(1f)) {
+                                FeedbackCard(message = actionMessage)
+                            }
+                            IconButton(onClick = { actionMessage = "" }, modifier = Modifier.size(28.dp)) {
+                                Icon(Icons.Filled.Close, contentDescription = "Dismiss", tint = TextSecondary, modifier = Modifier.size(15.dp))
+                            }
                         }
-                        if (rf.carrierInfo.isNotBlank()) {
-                            Text("CA: ${rf.carrierInfo}", style = MaterialTheme.typography.labelSmall, fontFamily = FontFamily.Monospace, color = AccentBlue)
-                        }
-                        if (rf.neighborCells.isNotEmpty()) {
-                            Text("Neighbors: ${rf.neighborCells.joinToString("  ")}", style = MaterialTheme.typography.labelSmall, fontFamily = FontFamily.Monospace, color = TextSecondary)
+                    }
+                    if (refreshError.isNotBlank()) {
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(8.dp),
+                            color = Warning.copy(alpha = 0.1f),
+                            border = BorderStroke(1.dp, Warning.copy(alpha = 0.4f))
+                        ) {
+                            Text(
+                                if (current == null) "Could not read modem status: $refreshError"
+                                else "Refresh issue: $refreshError (showing last reading).",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Warning,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                            )
                         }
                     }
                 }
             }
-            if (actionMessage.isNotBlank()) {
-                Spacer(Modifier.height(8.dp))
-                FeedbackCard(message = actionMessage)
-            }
-            if (refreshError.isNotBlank()) {
-                Spacer(Modifier.height(8.dp))
-                Text(
-                    if (current == null) "Could not read modem status: $refreshError" else "Refresh issue: $refreshError. Showing the last successful reading.",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = Warning
+        }
+
+        // ── 2. Separate, Spacious, Dismissible *#0011# RF Snapshot Card ────────
+        smRfSnapshot?.takeIf { it.success }?.let { rf ->
+            item(key = "sm_rf_snapshot") {
+                ServiceModeSnapshotCard(
+                    rf = rf,
+                    onDismiss = { smRfSnapshot = null }
                 )
             }
         }
 
-        val pageNames = listOf("Live Signal", "Overview", "Cells", "Diagnostics", "Controls")
-        TabRow(
-            selectedTabIndex = selectedPage,
-            containerColor = DarkCard,
-            contentColor = AccentCyan
-        ) {
-            pageNames.forEachIndexed { index, label ->
-                Tab(
-                    selected = selectedPage == index,
-                    onClick = { selectedPage = index },
-                    text = { Text(label, maxLines = 1, fontSize = 11.5.sp, overflow = TextOverflow.Ellipsis) }
-                )
+        // ── 3. Sticky Compact Scrollable Tab Strip ─────────────────────────────
+        stickyHeader(key = "tab_strip") {
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                color = DarkBg,
+                shadowElevation = 2.dp
+            ) {
+                Surface(
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                    shape = RoundedCornerShape(12.dp),
+                    color = DarkCard,
+                    border = BorderStroke(1.dp, DarkCardBorder)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(42.dp)
+                            .padding(horizontal = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        pageNames.forEachIndexed { index, label ->
+                            val selected = selectedPage == index
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxHeight()
+                                    .clickable { selectedPage = index },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    label,
+                                    fontSize = 12.sp,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                    color = if (selected) AccentCyan else TextSecondary,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                                if (selected) {
+                                    Box(
+                                        modifier = Modifier
+                                            .align(Alignment.BottomCenter)
+                                            .fillMaxWidth(0.75f)
+                                            .height(2.5.dp)
+                                            .clip(RoundedCornerShape(topStart = 2.dp, topEnd = 2.dp))
+                                            .background(AccentCyan)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 
-        Box(modifier = Modifier.fillMaxSize().weight(1f)) {
-            if (selectedPage == 0) {
+        // ── 4. Full-Width Spacious Tab Content ─────────────────────────────────
+        if (selectedPage == 0) {
+            item(key = "live_signal_page") {
                 Column(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .verticalScroll(rememberScrollState())
-                        .padding(top = 8.dp, bottom = 16.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     LiveSignalFinderPage(
                         simSlot = simSlot,
@@ -487,22 +638,34 @@ fun ModemStatusScreen() {
                         }
                     )
                 }
-            } else if (current == null && isRefreshing) {
-                LoadingBox()
-            } else if (current == null) {
-                Text(
-                    "No telemetry is available yet. Use Refresh to try again.",
-                    modifier = Modifier.align(Alignment.TopCenter).padding(24.dp),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = TextSecondary
-                )
-            } else {
+            }
+        } else if (current == null && isRefreshing) {
+            item(key = "loading") {
+                Box(modifier = Modifier.fillMaxWidth().padding(vertical = 40.dp)) {
+                    LoadingBox()
+                }
+            }
+        } else if (current == null) {
+            item(key = "empty") {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = CardDefaults.cardColors(containerColor = DarkCard),
+                    border = BorderStroke(1.dp, DarkCardBorder)
+                ) {
+                    Text(
+                        "No telemetry is available yet. Tap Refresh at the top to try again.",
+                        modifier = Modifier.padding(20.dp),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = TextSecondary
+                    )
+                }
+            }
+        } else {
+            item(key = "tab_content_$selectedPage") {
                 Column(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .verticalScroll(rememberScrollState())
-                        .padding(top = 8.dp, bottom = 16.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     when (selectedPage) {
                         1 -> OverviewPage(current)
@@ -543,6 +706,146 @@ fun ModemStatusScreen() {
 }
 
 @Composable
+private fun ServiceModeSnapshotCard(
+    rf: ServiceModeRfSnapshot,
+    onDismiss: () -> Unit
+) {
+    val freq = rf.arfcn.toIntOrNull()?.let { a ->
+        val f = if (a >= 100_000) ModemManager.nrArfcnToFreqMhz(a) else ModemManager.lteEarfcnToFreqMhz(a)
+        ModemManager.formatFreqMhz(f)
+    }.orEmpty()
+
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(14.dp),
+        colors = CardDefaults.cardColors(containerColor = DarkCard),
+        border = BorderStroke(1.dp, AccentCyan.copy(alpha = 0.45f))
+    ) {
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Icon(Icons.Filled.SignalCellularAlt, contentDescription = null, tint = AccentCyan, modifier = Modifier.size(16.dp))
+                    Text(
+                        "Live *#0011# Modem RF (SIM ${rf.simSlot + 1})",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = AccentCyan
+                    )
+                }
+                IconButton(onClick = onDismiss, modifier = Modifier.size(28.dp)) {
+                    Icon(Icons.Filled.Close, contentDescription = "Close snapshot", tint = TextSecondary, modifier = Modifier.size(16.dp))
+                }
+            }
+
+            // Primary carrier chips
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                MiniStatChip("BAND", rf.band.ifBlank { "—" }, AccentCyan, Modifier.weight(1f))
+                MiniStatChip("ARFCN", rf.arfcn.ifBlank { "—" }, TextPrimary, Modifier.weight(1.2f))
+                MiniStatChip("PCI", rf.pci.ifBlank { "—" }, TextPrimary, Modifier.weight(0.9f))
+                MiniStatChip("BW", if (rf.bandwidthMhz.isNotBlank()) "${rf.bandwidthMhz}M" else "—", AccentBlue, Modifier.weight(0.9f))
+            }
+            if (freq.isNotBlank() || rf.rrcState.isNotBlank() || rf.scsKhz.isNotBlank()) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (freq.isNotBlank()) MiniStatChip("FREQ", freq, TextSecondary, Modifier.weight(1.2f))
+                    if (rf.scsKhz.isNotBlank()) MiniStatChip("SCS", rf.scsKhz, TextSecondary, Modifier.weight(1f))
+                    if (rf.rrcState.isNotBlank()) MiniStatChip("RRC", rf.rrcState, Success, Modifier.weight(1f))
+                }
+            }
+            if (rf.rsrp.isNotBlank() || rf.rsrq.isNotBlank() || rf.sinr.isNotBlank() || rf.rssi.isNotBlank()) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    MiniStatChip("RSRP", if (rf.rsrp.isNotBlank()) "${rf.rsrp}" else "—", AccentCyan, Modifier.weight(1f))
+                    MiniStatChip("RSRQ", if (rf.rsrq.isNotBlank()) "${rf.rsrq}" else "—", TextPrimary, Modifier.weight(1f))
+                    MiniStatChip("SINR", if (rf.sinr.isNotBlank()) "${rf.sinr}" else "—", Success, Modifier.weight(1f))
+                    MiniStatChip("RSSI", if (rf.rssi.isNotBlank()) "${rf.rssi}" else "—", TextSecondary, Modifier.weight(1f))
+                }
+            }
+            if (rf.ri.isNotBlank() || rf.cqi.isNotBlank() || rf.layers.isNotBlank() || rf.dlBler.isNotBlank() || rf.txPower.isNotBlank()) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (rf.ri.isNotBlank()) MiniStatChip("RI", rf.ri, TextSecondary, Modifier.weight(1f))
+                    if (rf.cqi.isNotBlank()) MiniStatChip("CQI", rf.cqi, AccentBlue, Modifier.weight(1f))
+                    if (rf.layers.isNotBlank()) MiniStatChip("LAYERS", rf.layers, TextSecondary, Modifier.weight(1f))
+                    if (rf.dlBler.isNotBlank()) MiniStatChip("BLER", "${rf.dlBler}%", Warning, Modifier.weight(1f))
+                    if (rf.txPower.isNotBlank()) MiniStatChip("TX", "${rf.txPower}", TextPrimary, Modifier.weight(1f))
+                }
+            }
+            if (rf.bwpId.isNotBlank() || rf.ssbId.isNotBlank()) {
+                InfoRow("BWP / SSB", "BWP ${rf.bwpId.ifBlank { "—" }}  ·  SSB ${rf.ssbId.ifBlank { "—" }}", isMono = true)
+            }
+            if (rf.mcsDl.isNotBlank() || rf.mcsUl.isNotBlank()) {
+                InfoRow("MCS (DL / UL)", "${rf.mcsDl.ifBlank { "—" }}  /  ${rf.mcsUl.ifBlank { "—" }}", isMono = true)
+            }
+            if (rf.carrierInfo.isNotBlank()) {
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = AccentBlue.copy(alpha = 0.08f),
+                    border = BorderStroke(1.dp, AccentBlue.copy(alpha = 0.3f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        "CA: ${rf.carrierInfo}",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = FontFamily.Monospace,
+                        color = AccentBlue,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                    )
+                }
+            }
+            if (rf.neighborCells.isNotEmpty()) {
+                Text(
+                    "Neighbors: ${rf.neighborCells.joinToString("  ·  ")}",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontFamily = FontFamily.Monospace,
+                    color = TextSecondary,
+                    lineHeight = 16.sp
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun MiniStatChip(
+    label: String,
+    value: String,
+    valueColor: Color,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(8.dp),
+        color = DarkPanel,
+        border = BorderStroke(1.dp, DarkCardBorder)
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 7.dp, vertical = 6.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Text(
+                label,
+                style = MaterialTheme.typography.labelSmall,
+                fontSize = 8.5.sp,
+                color = TextTertiary,
+                maxLines = 1
+            )
+            Text(
+                value,
+                style = MaterialTheme.typography.labelMedium,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Bold,
+                color = valueColor,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+@Composable
 private fun LiveSignalFinderPage(
     simSlot: Int,
     onSelectSlot: (Int) -> Unit,
@@ -562,7 +865,7 @@ private fun LiveSignalFinderPage(
     } else -1L
     val isJustUpdated = freshAgeMs in 0L..600L
     SectionCard(
-        title = "Live Signal Finder (4×/sec)",
+        title = "Live Finder (4 Hz)",
         icon = Icons.Filled.SignalCellularAlt,
         subtitle = if (active != null) {
             val ageTxt = if (freshAgeMs >= 0L) String.format(Locale.ROOT, "%.1fs ago", freshAgeMs / 1000f) else "waiting"
@@ -572,15 +875,16 @@ private fun LiveSignalFinderPage(
         },
         badge = {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                if (liveEnabled && isJustUpdated) {
-                    Text(
-                        "NEW",
-                        style = MaterialTheme.typography.labelSmall,
-                        fontSize = 9.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        color = AccentCyan
-                    )
-                }
+                Text(
+                    "NEW",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontSize = 9.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = AccentCyan,
+                    maxLines = 1,
+                    softWrap = false,
+                    modifier = Modifier.alpha(if (liveEnabled && isJustUpdated) 1f else 0f)
+                )
                 Box(
                     modifier = Modifier
                         .size(9.dp)
@@ -591,7 +895,9 @@ private fun LiveSignalFinderPage(
                     if (liveEnabled) "LIVE 4 Hz" else "PAUSED",
                     style = MaterialTheme.typography.labelSmall,
                     fontWeight = FontWeight.Bold,
-                    color = if (liveEnabled) Success else Warning
+                    color = if (liveEnabled) Success else Warning,
+                    maxLines = 1,
+                    softWrap = false
                 )
             }
         }
@@ -599,14 +905,14 @@ private fun LiveSignalFinderPage(
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(
                 onClick = onToggleLive,
-                modifier = Modifier.weight(1f),
+                modifier = Modifier.weight(1f).height(40.dp),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = if (liveEnabled) Warning.copy(alpha = 0.2f) else Success.copy(alpha = 0.2f),
                     contentColor = if (liveEnabled) Warning else Success
                 ),
                 border = BorderStroke(1.dp, if (liveEnabled) Warning.copy(alpha = 0.5f) else Success.copy(alpha = 0.5f)),
-                shape = RoundedCornerShape(8.dp),
-                contentPadding = PaddingValues(vertical = 8.dp)
+                shape = RoundedCornerShape(10.dp),
+                contentPadding = PaddingValues(vertical = 0.dp)
             ) {
                 Icon(if (liveEnabled) Icons.Filled.Pause else Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
                 Spacer(Modifier.width(6.dp))
@@ -614,9 +920,9 @@ private fun LiveSignalFinderPage(
             }
             OutlinedButton(
                 onClick = onResetPeak,
-                modifier = Modifier.weight(1f),
-                shape = RoundedCornerShape(8.dp),
-                contentPadding = PaddingValues(vertical = 8.dp)
+                modifier = Modifier.weight(1f).height(40.dp),
+                shape = RoundedCornerShape(10.dp),
+                contentPadding = PaddingValues(vertical = 0.dp)
             ) {
                 Icon(Icons.Filled.RestartAlt, contentDescription = null, modifier = Modifier.size(16.dp))
                 Spacer(Modifier.width(6.dp))
@@ -624,7 +930,7 @@ private fun LiveSignalFinderPage(
             }
         }
 
-        // Compact Dual-SIM side-by-side comparison (from the same single 26 ms poll!)
+        // Dual-SIM side-by-side comparison
         Spacer(Modifier.height(10.dp))
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             DualSimMiniCard(
@@ -655,10 +961,13 @@ private fun LiveSignalFinderPage(
     val deltaBestExact = best?.let { active.scoreExact - it.scoreExact } ?: 0f
     val deltaBest = kotlin.math.round(deltaBestExact).toInt()
     val dispScore = history.scoreEma ?: active.scoreExact
+    val freqStr = ModemManager.formatFreqMhz(active.frequencyMhz)
+    val taDist = if (active.ta in 0..1282) "~${active.ta * 78} m" else "N/A"
+
     SectionCard(
-        title = "Placement Score · SIM ${simSlot + 1} (${active.operator.ifBlank { "Carrier" }})",
+        title = "Placement Score",
         icon = Icons.Filled.CellTower,
-        subtitle = "${active.rat}${if (active.band.isNotBlank()) " · Band ${active.band}" else ""}${if (active.bandwidthMhz > 0) " · ${active.bandwidthMhz} MHz" else ""}",
+        subtitle = "SIM ${simSlot + 1} · ${active.operator.ifBlank { "Carrier" }} · ${active.rat}${if (active.band.isNotBlank()) " · ${active.band}" else ""}${if (active.bandwidthMhz > 0) " · ${active.bandwidthMhz} MHz" else ""}",
         badge = { StatusPill(active.rating.uppercase(Locale.ROOT), active.score > 0, activeColor = scoreColor) }
     ) {
         Row(
@@ -666,42 +975,43 @@ private fun LiveSignalFinderPage(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Column {
-                Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                     Text(
                         String.format(Locale.ROOT, "%.1f", dispScore),
-                        fontSize = 36.sp,
+                        fontSize = 40.sp,
                         fontWeight = FontWeight.ExtraBold,
                         fontFamily = FontFamily.Monospace,
                         color = scoreColor
                     )
                     Text(
-                        "/ 100  (raw ${String.format(Locale.ROOT, "%.1f", active.scoreExact)})",
-                        style = MaterialTheme.typography.labelSmall,
+                        "/ 100",
+                        style = MaterialTheme.typography.titleSmall,
                         color = TextSecondary,
-                        modifier = Modifier.padding(bottom = 7.dp)
+                        modifier = Modifier.padding(bottom = 8.dp)
                     )
                 }
                 Text(
-                    "Weighted: 45% SINR · 35% RSRP · 20% RSRQ (EMA smoothed for 1 mm moves)",
+                    "Raw ${String.format(Locale.ROOT, "%.1f", active.scoreExact)}  ·  45% SINR · 35% RSRP · 20% RSRQ",
                     style = MaterialTheme.typography.labelSmall,
                     color = TextTertiary
                 )
             }
             if (best != null) {
                 Surface(
-                    shape = RoundedCornerShape(10.dp),
+                    shape = RoundedCornerShape(12.dp),
                     color = DarkPanel,
                     border = BorderStroke(1.dp, if (deltaBest >= -2) Success.copy(alpha = 0.6f) else DarkCardBorder)
                 ) {
                     Column(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                        horizontalAlignment = Alignment.End
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        horizontalAlignment = Alignment.End,
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
                     ) {
                         Text("BEST SPOT", style = MaterialTheme.typography.labelSmall, fontSize = 9.sp, color = AccentCyan, fontWeight = FontWeight.Bold)
                         Text(
                             "${best.score}/100",
-                            style = MaterialTheme.typography.titleMedium,
+                            style = MaterialTheme.typography.titleLarge,
                             fontFamily = FontFamily.Monospace,
                             fontWeight = FontWeight.Bold,
                             color = scoreToColor(best.score)
@@ -709,7 +1019,7 @@ private fun LiveSignalFinderPage(
                         Text(
                             when {
                                 deltaBest >= 0 -> "AT BEST"
-                                deltaBest >= -3 -> "$deltaBest pts (near best)"
+                                deltaBest >= -3 -> "$deltaBest pts (near)"
                                 else -> "$deltaBest pts vs best"
                             },
                             style = MaterialTheme.typography.labelSmall,
@@ -720,39 +1030,43 @@ private fun LiveSignalFinderPage(
                 }
             }
         }
-        Spacer(Modifier.height(8.dp))
+        Spacer(Modifier.height(10.dp))
         LinearProgressIndicator(
-            progress = (active.score / 100f).coerceIn(0f, 1f),
-            modifier = Modifier.fillMaxWidth().height(7.dp).clip(RoundedCornerShape(4.dp)),
+            progress = { (active.score / 100f).coerceIn(0f, 1f) },
+            modifier = Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(4.dp)),
             color = scoreColor,
             trackColor = DarkInputBg
         )
-        Spacer(Modifier.height(8.dp))
-        val freqStr = ModemManager.formatFreqMhz(active.frequencyMhz)
-        val taDist = if (active.ta in 0..1282) "~${active.ta * 78} m (TA ${active.ta})" else "N/A"
-        Text(
-            "PCI: ${active.pci.ifBlank { "?" }}  ·  ARFCN: ${if (active.arfcn > 0) active.arfcn else "?"}" +
-                (if (freqStr.isNotBlank()) " ($freqStr)" else "") +
-                "  ·  Level: ${active.level}/4",
-            style = MaterialTheme.typography.labelSmall,
-            fontFamily = FontFamily.Monospace,
-            color = TextSecondary
-        )
-        Text(
-            "Est. Distance: $taDist  ·  CQI: ${if (active.cqi in 0..15) active.cqi else "N/A"}  ·  Neighbors: ${active.neighborCount}",
-            style = MaterialTheme.typography.labelSmall,
-            fontFamily = FontFamily.Monospace,
-            color = TextTertiary
-        )
+        Spacer(Modifier.height(12.dp))
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            MiniStatChip("PCI", active.pci.ifBlank { "?" }, TextPrimary, Modifier.weight(0.9f))
+            MiniStatChip("ARFCN", if (active.arfcn > 0) "${active.arfcn}" else "?", AccentCyan, Modifier.weight(1.2f))
+            MiniStatChip("FREQ", freqStr.ifBlank { "—" }, TextSecondary, Modifier.weight(1.2f))
+        }
+        Spacer(Modifier.height(6.dp))
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            MiniStatChip("EST DIST", taDist, TextSecondary, Modifier.weight(1f))
+            MiniStatChip("CQI", if (active.cqi in 0..15) "${active.cqi}" else "N/A", AccentBlue, Modifier.weight(1f))
+            MiniStatChip("NEIGHBORS", "${active.neighborCount}", TextPrimary, Modifier.weight(1f))
+        }
         if (best != null) {
-            Spacer(Modifier.height(4.dp))
-            Text(
-                "Best recorded at ${SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(best.timestampMs))}: " +
-                    "RSRP ${fmtMetric(best.rsrp, "dBm")} · SINR ${fmtMetric(best.sinr, "dB")} · RSRQ ${fmtMetric(best.rsrq, "dB")}" +
-                    (if (best.band.isNotBlank()) " · ${best.band}" else ""),
-                style = MaterialTheme.typography.labelSmall,
-                color = AccentCyan.copy(alpha = 0.85f)
-            )
+            Spacer(Modifier.height(10.dp))
+            Surface(
+                shape = RoundedCornerShape(8.dp),
+                color = AccentCyan.copy(alpha = 0.08f),
+                border = BorderStroke(1.dp, AccentCyan.copy(alpha = 0.25f)),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    "Best at ${SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(best.timestampMs))}: " +
+                        "RSRP ${fmtMetric(best.rsrp, "dBm")} · SINR ${fmtMetric(best.sinr, "dB")} · RSRQ ${fmtMetric(best.rsrq, "dB")}" +
+                        (if (best.band.isNotBlank()) " · ${best.band}" else ""),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = AccentCyan,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                    lineHeight = 16.sp
+                )
+            }
         }
     }
 
@@ -760,8 +1074,13 @@ private fun LiveSignalFinderPage(
     SectionCard(
         title = "Live 30s Signal Trend (120 samples @ 4 Hz)",
         icon = Icons.Filled.Layers,
-        subtitle = "Cyan = RSRP (-120..-65 dBm) · Green = SINR (-5..30 dB) · Dashed = Best Score"
+        subtitle = "Watch curves stabilize for 5–10 s when positioning"
     ) {
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.padding(bottom = 8.dp)) {
+            LegendDot("RSRP (-120..-65 dBm)", AccentCyan)
+            LegendDot("SINR (-5..30 dB)", Success)
+            LegendDot("Best", Warning)
+        }
         SignalSparkline(samples = history.samples, bestScore = best?.score ?: 0)
     }
 
@@ -778,7 +1097,7 @@ private fun LiveSignalFinderPage(
         stats = history.rsrpStats,
         quality = classifyRsrp(active.rsrp),
         whatFor = "Measures raw power received from the cell tower's reference signal. Best metric for checking wall, glass, roof, or window blockage when choosing where to place the phone.",
-        ranges = "Excellent: > -80 dBm   ·   Good: -80 to -90   ·   Fair: -90 to -100   ·   Poor: < -100"
+        ranges = "Excellent > -80  ·  Good -80..-90  ·  Fair -90..-100  ·  Poor < -100"
     )
 
     DetailedSignalMetricCard(
@@ -792,7 +1111,7 @@ private fun LiveSignalFinderPage(
         stats = history.sinrStats,
         quality = classifySinr(active.sinr),
         whatFor = "Signal-to-Interference-and-Noise Ratio. This is the #1 driver of download/upload speed, lowest ping, and zero packet loss. Optimize SINR first when fixing the phone's permanent spot.",
-        ranges = "Excellent: > 20 dB   ·   Good: 13 to 20   ·   Fair: 0 to 13   ·   Poor: < 0"
+        ranges = "Excellent > 20 dB  ·  Good 13..20  ·  Fair 0..13  ·  Poor < 0"
     )
 
     DetailedSignalMetricCard(
@@ -806,7 +1125,7 @@ private fun LiveSignalFinderPage(
         stats = history.rsrqStats,
         quality = classifyRsrq(active.rsrq),
         whatFor = "Reference-Signal Received Quality reflects both tower congestion and nearby interference. Rotating the phone slightly often improves RSRQ even when RSRP stays identical.",
-        ranges = "Excellent: > -10 dB   ·   Good: -10 to -15   ·   Fair: -15 to -20   ·   Poor: < -20"
+        ranges = "Excellent > -10 dB  ·  Good -10..-15  ·  Fair -15..-20  ·  Poor < -20"
     )
 
     DetailedSignalMetricCard(
@@ -824,7 +1143,7 @@ private fun LiveSignalFinderPage(
         } else {
             "Total wideband power received across the entire channel (tower signal + noise + interference). If RSSI looks strong but RSRP/RSRQ are weak, interference or congestion is nearby."
         },
-        ranges = "LTE Excellent: > -65 dBm   ·   Good: -65 to -75   ·   Fair: -75 to -85   ·   Poor: < -85"
+        ranges = "LTE Excellent > -65  ·  Good -65..-75  ·  Fair -75..-85  ·  Poor < -85"
     )
 
     // Quick placement guide
@@ -834,15 +1153,23 @@ private fun LiveSignalFinderPage(
         subtitle = "Step-by-step for finding the permanent spot"
     ) {
         Text(
-            "1. Watch Placement Score & SINR first — a spot with RSRP -88 / SINR +22 dB will be much faster than RSRP -78 / SINR +6 dB.\n" +
-                "2. Hold the phone still for 5–10 seconds at each spot (window sill, upper shelf, near balcony) so the 30 s graph settles.\n" +
-                "3. Rotate the phone 45°–90°: internal antennas are directional and small angle changes often jump SINR by +4 to +8 dB.\n" +
-                "4. Keep away from metal grills, monitors, thick concrete pillars, and Wi-Fi routers (which raise noise and hurt SINR).\n" +
+            "1. Watch Placement Score & SINR first — a spot with RSRP -88 / SINR +22 dB will be much faster than RSRP -78 / SINR +6 dB.\n\n" +
+                "2. Hold the phone still for 5–10 seconds at each spot (window sill, upper shelf, near balcony) so the 30 s graph settles.\n\n" +
+                "3. Rotate the phone 45°–90°: internal antennas are directional and small angle changes often jump SINR by +4 to +8 dB.\n\n" +
+                "4. Keep away from metal grills, monitors, thick concrete pillars, and Wi-Fi routers (which raise noise and hurt SINR).\n\n" +
                 "5. Check both SIM 1 & SIM 2 cards at the top if you want one spot that works well on both carriers.",
             style = MaterialTheme.typography.bodySmall,
             color = TextSecondary,
             lineHeight = 18.sp
         )
+    }
+}
+
+@Composable
+private fun LegendDot(label: String, color: Color) {
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        Box(modifier = Modifier.size(7.dp).clip(CircleShape).background(color))
+        Text(label, style = MaterialTheme.typography.labelSmall, fontSize = 10.sp, color = TextSecondary)
     }
 }
 
@@ -862,7 +1189,7 @@ private fun DualSimMiniCard(
         color = if (selected) accent.copy(alpha = 0.12f) else DarkPanel,
         border = BorderStroke(if (selected) 1.5.dp else 1.dp, if (selected) accent else DarkCardBorder)
     ) {
-        Column(modifier = Modifier.padding(9.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     "$label · ${report?.operator?.take(10)?.ifBlank { "—" } ?: "…"}",
@@ -870,11 +1197,12 @@ private fun DualSimMiniCard(
                     fontWeight = FontWeight.Bold,
                     color = if (selected) TextPrimary else TextSecondary,
                     maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
                 )
                 Text(
                     if (report != null) "$sc" else "—",
-                    style = MaterialTheme.typography.labelMedium,
+                    style = MaterialTheme.typography.titleSmall,
                     fontFamily = FontFamily.Monospace,
                     fontWeight = FontWeight.ExtraBold,
                     color = accent
@@ -883,14 +1211,14 @@ private fun DualSimMiniCard(
             Text(
                 report?.let { "${it.rat}${if (it.band.isNotBlank()) " ${it.band}" else ""}" } ?: "Reading…",
                 style = MaterialTheme.typography.labelSmall,
-                fontSize = 10.sp,
+                fontSize = 10.5.sp,
                 color = if (report?.isNr == true) AccentCyan else TextTertiary,
                 maxLines = 1
             )
             Text(
-                report?.let { "RSRP ${fmtMetric(it.rsrp, "")} · SINR ${fmtMetric(it.sinr, "")}" } ?: "—",
+                report?.let { "RSRP ${fmtMetric(it.rsrp, "")}  ·  SINR ${fmtMetric(it.sinr, "")}" } ?: "—",
                 style = MaterialTheme.typography.labelSmall,
-                fontSize = 9.5.sp,
+                fontSize = 10.sp,
                 fontFamily = FontFamily.Monospace,
                 color = TextSecondary,
                 maxLines = 1
@@ -931,7 +1259,7 @@ private fun DetailedSignalMetricCard(
             Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
                     if (valid) "$value $unit" else "Not reported",
-                    fontSize = 24.sp,
+                    fontSize = 26.sp,
                     fontWeight = FontWeight.Bold,
                     fontFamily = FontFamily.Monospace,
                     color = if (valid) qColor else TextTertiary
@@ -943,41 +1271,45 @@ private fun DetailedSignalMetricCard(
                         fontWeight = FontWeight.Bold,
                         fontFamily = FontFamily.Monospace,
                         color = if (delta > 0) Success else Warning,
-                        modifier = Modifier.padding(bottom = 4.dp)
+                        modifier = Modifier.padding(bottom = 5.dp)
                     )
                 }
             }
-            Column(horizontalAlignment = Alignment.End) {
-                if (valid && emaValue != null) {
+            if (valid && emaValue != null) {
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = AccentCyan.copy(alpha = 0.1f),
+                    border = BorderStroke(1.dp, AccentCyan.copy(alpha = 0.3f))
+                ) {
                     Text(
                         String.format(Locale.ROOT, "EMA %.1f %s", emaValue, unit),
                         style = MaterialTheme.typography.labelSmall,
                         fontSize = 10.sp,
                         fontFamily = FontFamily.Monospace,
-                        color = AccentCyan
-                    )
-                }
-                if (stats.hasData) {
-                    Text(
-                        "MIN ${stats.min} · AVG ${stats.avg} · BEST ${stats.max}",
-                        style = MaterialTheme.typography.labelSmall,
-                        fontSize = 10.sp,
-                        fontFamily = FontFamily.Monospace,
-                        color = TextSecondary
+                        color = AccentCyan,
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
                     )
                 }
             }
         }
-        Spacer(Modifier.height(6.dp))
+        Spacer(Modifier.height(8.dp))
         LinearProgressIndicator(
-            progress = progress,
-            modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp)),
+            progress = { progress },
+            modifier = Modifier.fillMaxWidth().height(7.dp).clip(RoundedCornerShape(4.dp)),
             color = if (valid) qColor else DarkCardBorder,
             trackColor = DarkInputBg
         )
-        Spacer(Modifier.height(8.dp))
-        Text(whatFor, style = MaterialTheme.typography.bodySmall, color = TextSecondary, lineHeight = 16.sp)
-        Spacer(Modifier.height(4.dp))
+        if (stats.hasData) {
+            Spacer(Modifier.height(8.dp))
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                MiniStatChip("MIN", "${stats.min} $unit", TextSecondary, Modifier.weight(1f))
+                MiniStatChip("AVG", "${stats.avg} $unit", TextPrimary, Modifier.weight(1f))
+                MiniStatChip("BEST", "${stats.max} $unit", qColor, Modifier.weight(1f))
+            }
+        }
+        Spacer(Modifier.height(10.dp))
+        Text(whatFor, style = MaterialTheme.typography.bodySmall, color = TextSecondary, lineHeight = 18.sp)
+        Spacer(Modifier.height(6.dp))
         Text(ranges, style = MaterialTheme.typography.labelSmall, fontSize = 10.sp, color = TextTertiary, fontFamily = FontFamily.Monospace)
     }
 }
@@ -987,27 +1319,27 @@ private fun SignalSparkline(samples: List<LiveSignalReport>, bestScore: Int) {
     Canvas(
         modifier = Modifier
             .fillMaxWidth()
-            .height(110.dp)
-            .clip(RoundedCornerShape(8.dp))
+            .height(140.dp)
+            .clip(RoundedCornerShape(10.dp))
             .background(DarkInputBg)
-            .padding(vertical = 8.dp, horizontal = 4.dp)
+            .padding(vertical = 10.dp, horizontal = 6.dp)
     ) {
         val w = size.width
         val h = size.height
         // Subtle horizontal grid lines
         for (i in 1..3) {
             val y = h * i / 4f
-            drawLine(DarkCardBorder.copy(alpha = 0.4f), Offset(0f, y), Offset(w, y), strokeWidth = 1f)
+            drawLine(DarkCardBorder.copy(alpha = 0.45f), Offset(0f, y), Offset(w, y), strokeWidth = 1f)
         }
         // Dashed best-score line
         if (bestScore > 0) {
             val by = h - (bestScore.coerceIn(0, 100) / 100f) * h
             drawLine(
-                color = Warning.copy(alpha = 0.65f),
+                color = Warning.copy(alpha = 0.7f),
                 start = Offset(0f, by),
                 end = Offset(w, by),
-                strokeWidth = 1.5f,
-                pathEffect = PathEffect.dashPathEffect(floatArrayOf(8f, 6f))
+                strokeWidth = 1.8f,
+                pathEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 7f))
             )
         }
         if (samples.size < 2) return@Canvas
@@ -1031,7 +1363,7 @@ private fun SignalSparkline(samples: List<LiveSignalReport>, bestScore: Int) {
                     path.lineTo(x, y)
                 }
             }
-            drawPath(path, color = color, style = Stroke(width = 3.5f, cap = StrokeCap.Round, join = StrokeJoin.Round))
+            drawPath(path, color = color, style = Stroke(width = 3.8f, cap = StrokeCap.Round, join = StrokeJoin.Round))
         }
 
         drawSeries(samples.map { it.rsrp }, -120f, -65f, AccentCyan)
@@ -1089,6 +1421,13 @@ private fun OverviewPage(snapshot: ModemScreenSnapshot) {
     val servingLte = cells.lteCells.firstOrNull { it.isServing }
     val dataRat = currentRat(snapshot)
     val dataRegistration = displayReported(snapshot.diagnostics["dataRegistration"])
+    val voiceRat = displayReported(snapshot.cells.voiceRat.ifBlank { snapshot.diagnostics["voiceRat"] })
+    val primaryBw = when {
+        servingNr != null && servingNr.bandwidthMhz > 0 -> "${servingNr.bandwidthMhz} MHz"
+        servingLte != null && servingLte.bandwidthMhz > 0 -> "${servingLte.bandwidthMhz} MHz"
+        cells.totalBandwidthMhz > 0 -> "${cells.totalBandwidthMhz} MHz"
+        else -> "Not reported"
+    }
 
     SectionCard(
         title = "Network at a glance",
@@ -1096,13 +1435,17 @@ private fun OverviewPage(snapshot: ModemScreenSnapshot) {
         subtitle = "Android telephony service-state summary"
     ) {
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            MetricTile("DATA RAT", dataRat, "Current data radio technology", AccentCyan, Modifier.weight(1f))
-            MetricTile("DATA REGISTRATION", dataRegistration, "Android service-state report", AccentBlue, Modifier.weight(1f))
+            MetricTile("DATA RAT", dataRat, "Active data radio", AccentCyan, Modifier.weight(1f))
+            MetricTile("REGISTRATION", dataRegistration, "Data service state", AccentBlue, Modifier.weight(1f))
         }
         Spacer(Modifier.height(8.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            MetricTile("VOICE RAT", voiceRat, "Voice / CS domain", Success, Modifier.weight(1f))
+            MetricTile("BANDWIDTH", primaryBw, "Serving channel width", Warning, Modifier.weight(1f))
+        }
+        Spacer(Modifier.height(10.dp))
         InfoRow("Carrier", snapshot.device.operator.ifBlank { "Not reported" })
         InfoRow("PLMN", snapshot.device.plmn.ifBlank { "Not reported" }, isMono = true)
-        InfoRow("Voice RAT", displayReported(snapshot.cells.voiceRat.ifBlank { snapshot.diagnostics["voiceRat"] }), isMono = true)
     }
 
     if (servingNr != null) {
@@ -1112,13 +1455,16 @@ private fun OverviewPage(snapshot: ModemScreenSnapshot) {
             subtitle = "CellInfo reported this as registered",
             badge = { StatusPill("SERVING", true, activeColor = Success) }
         ) {
-            InfoRow("Band", displayReported(servingNr.bands), isMono = true)
-            InfoRow("NR-ARFCN", servingNr.arfcn.takeIf { it > 0 }?.toString() ?: "Not reported", isMono = true)
-            InfoRow("Physical cell ID", displayReported(servingNr.pci), isMono = true)
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                MiniStatChip("BAND", displayReported(servingNr.bands), AccentCyan, Modifier.weight(1f))
+                MiniStatChip("NR-ARFCN", servingNr.arfcn.takeIf { it > 0 }?.toString() ?: "—", TextPrimary, Modifier.weight(1.2f))
+                MiniStatChip("PCI", displayReported(servingNr.pci), TextPrimary, Modifier.weight(0.9f))
+                MiniStatChip("BW", servingNr.bandwidthMhz.takeIf { it > 0 }?.let { "${it}M" } ?: "—", AccentBlue, Modifier.weight(0.9f))
+            }
+            Spacer(Modifier.height(8.dp))
             InfoRow("Tracking area", displayReported(servingNr.tac), isMono = true)
-            InfoRow("Downlink bandwidth", servingNr.bandwidthMhz.takeIf { it > 0 }?.let { "$it MHz" } ?: "Not reported")
             InfoRow("Cell operator", servingNr.operator.ifBlank { snapshot.device.operator.ifBlank { "Not reported" } })
-            Spacer(Modifier.height(6.dp))
+            Spacer(Modifier.height(8.dp))
             SignalBar("SS-RSRP", servingNr.ssRsrp, -140, -44, infoText = modemFieldExplanation("SS-RSRP"))
             SignalBar("SS-SINR", servingNr.ssSinr, -20, 30, "dB", infoText = modemFieldExplanation("SS-SINR"))
             SignalBar("SS-RSRQ", servingNr.ssRsrq, -20, -3, "dB", infoText = modemFieldExplanation("SS-RSRQ"))
@@ -1140,20 +1486,26 @@ private fun OverviewPage(snapshot: ModemScreenSnapshot) {
             subtitle = if (cells.hasSyntheticServingCell && servingLte == null) "Service-state fallback; CellInfo returned no LTE cell" else "CellInfo registered-cell details"
         ) {
             if (servingLte != null) {
-                InfoRow("Band", displayReported(servingLte.bands), isMono = true)
-                InfoRow("EARFCN", servingLte.earfcn.takeIf { it > 0 }?.toString() ?: "Not reported", isMono = true)
-                InfoRow("Physical cell ID", displayReported(servingLte.pci), isMono = true)
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    MiniStatChip("BAND", displayReported(servingLte.bands), AccentBlue, Modifier.weight(1f))
+                    MiniStatChip("EARFCN", servingLte.earfcn.takeIf { it > 0 }?.toString() ?: "—", TextPrimary, Modifier.weight(1.2f))
+                    MiniStatChip("PCI", displayReported(servingLte.pci), TextPrimary, Modifier.weight(0.9f))
+                    MiniStatChip("BW", servingLte.bandwidthMhz.takeIf { it > 0 }?.let { "${it}M" } ?: "—", AccentCyan, Modifier.weight(0.9f))
+                }
+                Spacer(Modifier.height(8.dp))
                 InfoRow("Tracking area", displayReported(servingLte.tac), isMono = true)
-                InfoRow("Bandwidth", servingLte.bandwidthMhz.takeIf { it > 0 }?.let { "$it MHz" } ?: "Not reported")
-                Spacer(Modifier.height(6.dp))
+                Spacer(Modifier.height(8.dp))
                 SignalBar("RSRP", servingLte.rsrp, -140, -44, infoText = modemFieldExplanation("RSRP"))
                 SignalBar("RSRQ", servingLte.rsrq, -20, -3, "dB", infoText = modemFieldExplanation("RSRQ"))
                 SignalBar("RSSNR", servingLte.rssnr, -20, 50, "dB", infoText = modemFieldExplanation("RSSNR"))
             } else {
-                InfoRow("Band", displayReported(cells.syntheticBand), isMono = true)
-                InfoRow("EARFCN", cells.syntheticEarfcn.takeIf { it > 0 }?.toString() ?: "Not reported", isMono = true)
-                InfoRow("Physical cell ID", cells.syntheticPci.takeIf { it >= 0 }?.toString() ?: "Not reported", isMono = true)
-                InfoRow("Bandwidth", cells.syntheticBwMhz.takeIf { it > 0 }?.let { "$it MHz" } ?: "Not reported")
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    MiniStatChip("BAND", displayReported(cells.syntheticBand), AccentBlue, Modifier.weight(1f))
+                    MiniStatChip("EARFCN", cells.syntheticEarfcn.takeIf { it > 0 }?.toString() ?: "—", TextPrimary, Modifier.weight(1.2f))
+                    MiniStatChip("PCI", cells.syntheticPci.takeIf { it >= 0 }?.toString() ?: "—", TextPrimary, Modifier.weight(0.9f))
+                    MiniStatChip("BW", cells.syntheticBwMhz.takeIf { it > 0 }?.let { "${it}M" } ?: "—", AccentCyan, Modifier.weight(0.9f))
+                }
+                Spacer(Modifier.height(6.dp))
                 Text(
                     "Fallback values are derived from Android service state and are not a complete CellInfo record.",
                     style = MaterialTheme.typography.labelSmall,
@@ -1177,6 +1529,7 @@ private fun OverviewPage(snapshot: ModemScreenSnapshot) {
         SignalBar("RIL RSRP", snapshot.signal.rsrp, -140, -44, infoText = modemFieldExplanation("RSRP"))
         SignalBar("RIL RSRQ", snapshot.signal.rsrq, -20, -3, "dB", infoText = modemFieldExplanation("RSRQ"))
         SignalBar("RIL SINR", snapshot.signal.sinr, -20, 50, "dB", infoText = modemFieldExplanation("SINR"))
+        Spacer(Modifier.height(4.dp))
         InfoRow("RIL network type", snapshot.signal.networkType.ifBlank { "Not reported" })
     }
 }
@@ -1200,6 +1553,7 @@ private fun CellsPage(snapshot: ModemScreenSnapshot) {
         InfoRow("Component carriers listed", cells.componentCarriers.size.toString())
         if (cells.totalBandwidthMhz > 0) InfoRow("Reported total bandwidth", "${cells.totalBandwidthMhz} MHz")
         if (cells.componentCarriers.isEmpty()) {
+            Spacer(Modifier.height(4.dp))
             Text(
                 "No physical-channel entries were returned. The carrier-aggregation flag and an empty carrier list can disagree on some vendor builds.",
                 style = MaterialTheme.typography.bodySmall,
@@ -1208,29 +1562,31 @@ private fun CellsPage(snapshot: ModemScreenSnapshot) {
         } else {
             cells.componentCarriers.forEachIndexed { index, carrier ->
                 Surface(
-                    modifier = Modifier.fillMaxWidth().padding(top = 7.dp),
+                    modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
                     color = DarkPanel,
                     shape = RoundedCornerShape(10.dp),
-                    border = BorderStroke(1.dp, DarkCardBorder)
+                    border = BorderStroke(1.dp, if (carrier.isPrimary) AccentBlue.copy(alpha = 0.45f) else DarkCardBorder)
                 ) {
-                    Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                "${carrier.rat.ifBlank { "Carrier" }} ${if (carrier.isPrimary) "primary" else "secondary"} ${index + 1}",
+                                "${carrier.rat.ifBlank { "Carrier" }} ${if (carrier.isPrimary) "Primary (PCC)" else "Secondary (SCC${index})"}",
                                 style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.SemiBold,
+                                fontWeight = FontWeight.Bold,
                                 color = if (carrier.isPrimary) AccentBlue else TextPrimary
                             )
                             if (carrier.isPrimary) StatusPill("PRIMARY", true, activeColor = AccentBlue)
                         }
-                        InfoRow("Band", carrier.band.takeIf { it > 0 }?.let { "${carrier.rat} $it" } ?: "Not reported", isMono = true)
-                        InfoRow("Channel", carrier.channelNumber.takeIf { it > 0 }?.toString() ?: "Not reported", isMono = true)
-                        InfoRow("Bandwidth", carrier.bandwidthMhz.takeIf { it > 0 }?.let { "$it MHz" } ?: "Not reported")
-                        InfoRow("Physical cell ID", carrier.pci.takeIf { it >= 0 }?.toString() ?: "Not reported", isMono = true)
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            MiniStatChip("BAND", carrier.band.takeIf { it > 0 }?.let { "${carrier.rat} $it" } ?: "—", TextPrimary, Modifier.weight(1f))
+                            MiniStatChip("CHANNEL", carrier.channelNumber.takeIf { it > 0 }?.toString() ?: "—", AccentCyan, Modifier.weight(1.1f))
+                            MiniStatChip("BW", carrier.bandwidthMhz.takeIf { it > 0 }?.let { "${it}M" } ?: "—", AccentBlue, Modifier.weight(0.9f))
+                            MiniStatChip("PCI", carrier.pci.takeIf { it >= 0 }?.toString() ?: "—", TextPrimary, Modifier.weight(0.9f))
+                        }
                         InfoRow("Frequency range", displayReported(carrier.frequencyRange))
                     }
                 }
@@ -1243,7 +1599,7 @@ private fun CellsPage(snapshot: ModemScreenSnapshot) {
             cells.nrCells.forEachIndexed { index, cell ->
                 ObservedCellCard(
                     title = "NR ${cell.bands.ifBlank { "band not reported" }}",
-                    subtitle = "ARFCN ${cell.arfcn.takeIf { it > 0 }?.toString() ?: "not reported"} • PCI ${displayReported(cell.pci)}",
+                    subtitle = "ARFCN ${cell.arfcn.takeIf { it > 0 }?.toString() ?: "—"}  ·  PCI ${displayReported(cell.pci)}",
                     isServing = cell.isServing,
                     details = listOf(
                         "Tracking area" to displayReported(cell.tac),
@@ -1266,7 +1622,7 @@ private fun CellsPage(snapshot: ModemScreenSnapshot) {
             cells.lteCells.forEachIndexed { index, cell ->
                 ObservedCellCard(
                     title = "LTE ${cell.bands.ifBlank { "band not reported" }}",
-                    subtitle = "EARFCN ${cell.earfcn.takeIf { it > 0 }?.toString() ?: "not reported"} • PCI ${displayReported(cell.pci)}",
+                    subtitle = "EARFCN ${cell.earfcn.takeIf { it > 0 }?.toString() ?: "—"}  ·  PCI ${displayReported(cell.pci)}",
                     isServing = cell.isServing,
                     details = listOf(
                         "Tracking area" to displayReported(cell.tac),
@@ -1289,7 +1645,7 @@ private fun CellsPage(snapshot: ModemScreenSnapshot) {
             cells.wcdmaCells.forEachIndexed { index, cell ->
                 ObservedCellCard(
                     title = "WCDMA${if (cell.isServing) " • serving" else " • neighbor ${index + 1}"}",
-                    subtitle = "UARFCN ${cell.arfcn.takeIf { it > 0 }?.toString() ?: "not reported"} • PSC ${displayReported(cell.psc)}",
+                    subtitle = "UARFCN ${cell.arfcn.takeIf { it > 0 }?.toString() ?: "—"}  ·  PSC ${displayReported(cell.psc)}",
                     isServing = cell.isServing,
                     details = listOf("LAC" to displayReported(cell.lac), "Operator" to cell.operator.ifBlank { "Not reported" }),
                     readings = listOf(
@@ -1302,7 +1658,7 @@ private fun CellsPage(snapshot: ModemScreenSnapshot) {
             cells.gsmCells.forEachIndexed { index, cell ->
                 ObservedCellCard(
                     title = "GSM${if (cell.isServing) " • serving" else " • neighbor ${index + 1}"}",
-                    subtitle = "ARFCN ${cell.arfcn.takeIf { it > 0 }?.toString() ?: "not reported"} • CID ${displayReported(cell.cid)}",
+                    subtitle = "ARFCN ${cell.arfcn.takeIf { it > 0 }?.toString() ?: "—"}  ·  CID ${displayReported(cell.cid)}",
                     isServing = cell.isServing,
                     details = listOf("LAC" to displayReported(cell.lac), "BSIC" to displayReported(cell.bsic), "Operator" to cell.operator.ifBlank { "Not reported" }),
                     readings = listOf(SignalReading("RSSI", cell.rssi.takeIf { it != 0 } ?: -999, -120, -20)),
@@ -1353,15 +1709,23 @@ private fun DiagnosticsPage(snapshot: ModemScreenSnapshot) {
         if (interfaceStats.isBlank() || interfaceStats == "No active rmnet/ccmni counters reported") {
             Text("No non-zero mobile interface counters were reported.", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
         } else {
-            Text(
-                interfaceStats,
-                style = MaterialTheme.typography.labelSmall,
-                color = TextPrimary,
-                fontFamily = FontFamily.Monospace,
-                lineHeight = 18.sp
-            )
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(8.dp),
+                color = DarkPanel,
+                border = BorderStroke(1.dp, DarkCardBorder)
+            ) {
+                Text(
+                    interfaceStats,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = AccentCyan,
+                    fontFamily = FontFamily.Monospace,
+                    lineHeight = 19.sp,
+                    modifier = Modifier.padding(10.dp)
+                )
+            }
         }
-        Spacer(Modifier.height(5.dp))
+        Spacer(Modifier.height(6.dp))
         Text(
             "Counters are cumulative kernel interface totals, not current throughput. Several rmnet interfaces may be active for different data contexts.",
             style = MaterialTheme.typography.labelSmall,
@@ -1387,6 +1751,7 @@ private fun DiagnosticsPage(snapshot: ModemScreenSnapshot) {
         ).forEach { (label, key) ->
             InfoRow(label, displayProperty(properties[key]), isMono = true)
         }
+        Spacer(Modifier.height(4.dp))
         Text(
             "A value of 1 means the property reads 1; it does not prove the service is registered or that the modem honored it.",
             style = MaterialTheme.typography.labelSmall,
@@ -1410,7 +1775,7 @@ private fun DiagnosticsPage(snapshot: ModemScreenSnapshot) {
         InfoRow("LTE 256-QAM property", snapshot.rf.lte256QamProperty, isMono = true)
         InfoRow("NR CA maximum property", snapshot.rf.nrCaMaxProperty, isMono = true)
         InfoRow("LTE CA maximum property", snapshot.rf.lteCaMaxProperty, isMono = true)
-        Spacer(Modifier.height(4.dp))
+        Spacer(Modifier.height(6.dp))
         Text(
             "These values do not measure transmit power, confirm SAR enforcement, prove feature activation, or predict throughput.",
             style = MaterialTheme.typography.labelSmall,
@@ -1446,9 +1811,10 @@ private fun ControlsPage(
         Text(
             "These controls may be unsupported by the vendor firmware. A matching readback does not confirm that Android or the modem applied the requested behavior. Leave unchanged unless you understand the network impact.",
             style = MaterialTheme.typography.bodySmall,
-            color = Warning
+            color = Warning,
+            lineHeight = 18.sp
         )
-        Spacer(Modifier.height(8.dp))
+        Spacer(Modifier.height(10.dp))
         PropertySwitch(
             title = "Smart 5G global setting",
             summary = "Stored setting only; adaptive 5G behavior is not verified here.",
@@ -1456,7 +1822,7 @@ private fun ControlsPage(
             enabled = !isBusy,
             onCheckedChange = { onSettingChange("smart5g", it) }
         )
-        Spacer(Modifier.height(8.dp))
+        Spacer(Modifier.height(10.dp))
         PropertySwitch(
             title = "NR power-saving vendor property",
             summary = "Vendor property readback; power use or radio behavior is not confirmed.",
@@ -1474,18 +1840,20 @@ private fun ControlsPage(
         OutlinedButton(
             onClick = onRestartRil,
             enabled = !isBusy,
-            modifier = Modifier.fillMaxWidth(),
-            colors = ButtonDefaults.outlinedButtonColors(contentColor = Warning)
+            modifier = Modifier.fillMaxWidth().height(42.dp),
+            shape = RoundedCornerShape(10.dp),
+            colors = ButtonDefaults.outlinedButtonColors(contentColor = Warning),
+            border = BorderStroke(1.dp, Warning.copy(alpha = 0.55f))
         ) {
             if (isRestarting) {
                 CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = Warning)
                 Spacer(Modifier.width(8.dp))
             }
-            Text(if (isRestarting) "Requesting radio service restart…" else "Restart RIL service")
+            Text(if (isRestarting) "Requesting radio service restart…" else "Restart RIL service", fontWeight = FontWeight.SemiBold)
         }
         Text(
             "The app reports whether the request was accepted; it cannot guarantee that the service restarted or re-registered.",
-            modifier = Modifier.padding(top = 6.dp),
+            modifier = Modifier.padding(top = 8.dp),
             style = MaterialTheme.typography.labelSmall,
             color = TextSecondary
         )
@@ -1509,13 +1877,13 @@ private fun PropertySwitch(
         border = BorderStroke(1.dp, DarkCardBorder)
     ) {
         Row(
-            modifier = Modifier.fillMaxWidth().padding(10.dp),
+            modifier = Modifier.fillMaxWidth().padding(12.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Column(modifier = Modifier.weight(1f).padding(end = 8.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                 Text(title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold, color = TextPrimary)
-                Text(summary, style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+                Text(summary, style = MaterialTheme.typography.labelSmall, color = TextSecondary, lineHeight = 16.sp)
                 Text(
                     "Current readback: ${displayProperty(value)}",
                     style = MaterialTheme.typography.labelSmall,
@@ -1541,17 +1909,17 @@ private fun MetricTile(label: String, value: String, detail: String, color: Colo
         shape = RoundedCornerShape(10.dp),
         border = BorderStroke(1.dp, color.copy(alpha = 0.3f))
     ) {
-        Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text(label, style = MaterialTheme.typography.labelSmall, color = TextSecondary, fontSize = 9.sp)
+        Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Text(label, style = MaterialTheme.typography.labelSmall, color = TextSecondary, fontSize = 9.5.sp, maxLines = 1)
             Text(
                 value,
                 style = MaterialTheme.typography.titleSmall,
                 color = color,
                 fontWeight = FontWeight.Bold,
-                maxLines = 2,
+                maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
-            Text(detail, style = MaterialTheme.typography.labelSmall, color = TextSecondary, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Text(detail, style = MaterialTheme.typography.labelSmall, color = TextTertiary, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }
 }
@@ -1566,22 +1934,24 @@ private fun ObservedCellCard(
     index: Int
 ) {
     Surface(
-        modifier = Modifier.fillMaxWidth().padding(top = if (index == 0) 2.dp else 6.dp),
+        modifier = Modifier.fillMaxWidth().padding(top = if (index == 0) 2.dp else 8.dp),
         color = DarkPanel,
         shape = RoundedCornerShape(10.dp),
-        border = BorderStroke(1.dp, if (isServing) AccentBlue.copy(alpha = 0.5f) else DarkCardBorder)
+        border = BorderStroke(1.dp, if (isServing) AccentBlue.copy(alpha = 0.55f) else DarkCardBorder)
     ) {
-        Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(title, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold, color = TextPrimary)
+                Text(title, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold, color = TextPrimary)
                 if (isServing) StatusPill("SERVING", true, activeColor = Success)
             }
             Text(subtitle, style = MaterialTheme.typography.labelSmall, color = TextSecondary, fontFamily = FontFamily.Monospace)
+            Spacer(Modifier.height(2.dp))
             details.forEach { (label, value) -> InfoRow(label, value) }
+            Spacer(Modifier.height(4.dp))
             readings.forEach { reading ->
                 SignalBar(
                     reading.label,
@@ -1627,22 +1997,24 @@ private fun displayProperty(value: String?): String {
 private fun InfoRow(label: String, value: String, isMono: Boolean = false) {
     var showExplanation by remember { mutableStateOf(false) }
     Row(
-        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+        modifier = Modifier.fillMaxWidth().padding(vertical = 5.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Row(
-            modifier = Modifier.weight(1f),
+            modifier = Modifier.weight(1.1f),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
                 label,
-                modifier = Modifier.weight(1f),
+                modifier = Modifier.weight(1f, fill = false),
                 color = TextSecondary,
-                style = MaterialTheme.typography.bodySmall
+                style = MaterialTheme.typography.bodySmall,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
             )
             Box(
                 modifier = Modifier
-                    .size(24.dp)
+                    .size(22.dp)
                     .clickable(role = Role.Button) { showExplanation = true }
                     .semantics {
                         contentDescription = "Explain $label"
@@ -1653,15 +2025,15 @@ private fun InfoRow(label: String, value: String, isMono: Boolean = false) {
                 Icon(
                     Icons.Filled.Info,
                     contentDescription = null,
-                    tint = AccentBlue.copy(alpha = 0.8f),
+                    tint = AccentBlue.copy(alpha = 0.75f),
                     modifier = Modifier.size(13.dp)
                 )
             }
         }
-        Spacer(Modifier.width(8.dp))
+        Spacer(Modifier.width(10.dp))
         Text(
             value,
-            modifier = Modifier.weight(1f),
+            modifier = Modifier.weight(0.95f),
             color = TextPrimary,
             style = MaterialTheme.typography.bodySmall,
             fontWeight = FontWeight.SemiBold,
@@ -1676,7 +2048,8 @@ private fun InfoRow(label: String, value: String, isMono: Boolean = false) {
             text = { Text(modemFieldExplanation(label)) },
             confirmButton = {
                 TextButton(onClick = { showExplanation = false }) { Text("Got it") }
-            }
+            },
+            containerColor = DarkCard
         )
     }
 }
