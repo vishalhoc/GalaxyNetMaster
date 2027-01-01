@@ -242,8 +242,8 @@ if should_apply_profile_group rps_steering; then
     echo 32768 > /proc/sys/net/core/rps_sock_flow_entries 2>/dev/null
 fi
 echo 1 > /proc/sys/net/ipv4/ip_forward_use_pmtu 2>/dev/null
-# Default eth0 NCM MTU to 1372 (matches Jio v4-rmnet4 CLAT MTU & >=1280 IPv6 min) unless overridden
-[ -e "$ETH_STATE/eth0_mtu_override" ] || echo 1372 > "$ETH_STATE/eth0_mtu_override" 2>/dev/null || true
+# Default eth0 NCM MTU mode to "auto" (tracks live active SIM MTU: Jio CLAT 1372, Airtel 1400/1500, any carrier)
+[ -e "$ETH_STATE/eth0_mtu_override" ] || echo auto > "$ETH_STATE/eth0_mtu_override" 2>/dev/null || true
 
 # Ensure static ethtool is accessible globally when bundled in ramdisk or module
 if [ -x /debug_ramdisk/ethtool ] && [ ! -x /system/bin/ethtool ]; then
@@ -1231,9 +1231,9 @@ setup_eth0_tether() {
     if dumpsys ethernet 2>/dev/null | grep -q "Tethering interface mode: 2"; then
         mtu_override="$ETH_STATE/eth0_mtu_override"
         if [ -r "$mtu_override" ]; then
-            desired_mtu=$(cat "$mtu_override" 2>/dev/null)
+            desired_mtu=$(tr -d ' \r\n' < "$mtu_override" 2>/dev/null)
             case "$desired_mtu" in
-                ''|*[!0-9]*) ;;
+                ''|auto|AUTO|*[!0-9]*) ;;
                 *)
                     if [ "$desired_mtu" -ge 1280 ] && [ "$desired_mtu" -le 1500 ]; then
                         current_mtu=$(cat /sys/class/net/eth0/mtu 2>/dev/null)

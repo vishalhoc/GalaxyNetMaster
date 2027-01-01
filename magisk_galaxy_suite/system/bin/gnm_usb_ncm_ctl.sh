@@ -240,6 +240,47 @@ get_upstream_iface() {
     echo ""
 }
 
+# Dynamic per-SIM MTU (works for Jio CLAT 1372, Airtel 1400/1500, Vi/BSNL, roaming, or any SIM).
+# Returns explicit numeric override from eth0_mtu_override if pinned (1280..1500);
+# otherwise ("auto" or missing) reads min(v4_mtu, base_v6_mtu) from the active cellular iface.
+detect_optimal_mtu() {
+    ov_file="$STATE_DIR/eth0_mtu_override"
+    if [ -r "$ov_file" ]; then
+        ov=$(tr -d ' \r\n' < "$ov_file" 2>/dev/null)
+        case "$ov" in
+            ''|auto|AUTO) ;;
+            *[!0-9]*) ;;
+            *)
+                if [ "$ov" -ge 1280 ] && [ "$ov" -le 1500 ]; then
+                    echo "$ov"
+                    return 0
+                fi
+                ;;
+        esac
+    fi
+    up="${1:-$(get_upstream_iface)}"
+    best=""
+    if [ -n "$up" ] && [ -r "/sys/class/net/$up/mtu" ]; then
+        best=$(tr -dc '0-9' < "/sys/class/net/$up/mtu" 2>/dev/null)
+        base="${up#v4-}"
+        if [ "$base" != "$up" ] && [ -r "/sys/class/net/$base/mtu" ]; then
+            bm=$(tr -dc '0-9' < "/sys/class/net/$base/mtu" 2>/dev/null)
+            case "$bm" in ''|*[!0-9]*) ;; *)
+                if [ -z "$best" ] || [ "$bm" -lt "$best" ]; then best="$bm"; fi
+            ;; esac
+        elif [ -r "/sys/class/net/v4-$up/mtu" ]; then
+            cm=$(tr -dc '0-9' < "/sys/class/net/v4-$up/mtu" 2>/dev/null)
+            case "$cm" in ''|*[!0-9]*) ;; *)
+                if [ -z "$best" ] || [ "$cm" -lt "$best" ]; then best="$cm"; fi
+            ;; esac
+        fi
+    fi
+    case "$best" in ''|*[!0-9]*) best=1372 ;; esac
+    [ "$best" -lt 1280 ] && best=1280
+    [ "$best" -gt 1500 ] && best=1500
+    echo "$best"
+}
+
 get_isp_ipv4_dns() {
     up="$1"
     raw=""
@@ -671,18 +712,15 @@ cmd_enable() {
         rm "$f" 2>/dev/null || log_ncm "WARN: rm $f failed"
     done
 
-    # Apply eth0 MTU override (if configured) while UDC is unbound so dev->port_usb == NULL
+    # Apply dynamic per-SIM MTU (or pinned eth0_mtu_override) while UDC is unbound so dev->port_usb == NULL
     # (ueth_change_mtu returns -EBUSY while USB is bound). Also mirror into rndis_mtu for fresh setups.
-    mtu_override="$STATE_DIR/eth0_mtu_override"
-    if [ -r "$mtu_override" ]; then
-        desired_mtu=$(tr -dc '0-9' < "$mtu_override" 2>/dev/null)
-        if [ -n "$desired_mtu" ] && [ "$desired_mtu" -ge 1280 ] && [ "$desired_mtu" -le 1500 ]; then
-            [ -w /sys/module/u_ether/parameters/rndis_mtu ] && echo "$desired_mtu" > /sys/module/u_ether/parameters/rndis_mtu 2>/dev/null || true
-            if [ -d /sys/class/net/eth0 ]; then
-                "$IP_BIN" link set dev eth0 down 2>/dev/null || true
-                "$IP_BIN" link set dev eth0 mtu "$desired_mtu" 2>/dev/null && log_ncm "Applied eth0 MTU=$desired_mtu while unbound" || true
-            fi
-        fi
+    up_pre=$(get_upstream_iface)
+    desired_mtu=$(detect_optimal_mtu "$up_pre")
+    case "$desired_mtu" in ''|*[!0-9]*) desired_mtu=1372 ;; esac
+    [ -w /sys/module/u_ether/parameters/rndis_mtu ] && echo "$desired_mtu" > /sys/module/u_ether/parameters/rndis_mtu 2>/dev/null || true
+    if [ -d /sys/class/net/eth0 ]; then
+        "$IP_BIN" link set dev eth0 down 2>/dev/null || true
+        "$IP_BIN" link set dev eth0 mtu "$desired_mtu" 2>/dev/null && log_ncm "Applied eth0 MTU=$desired_mtu (upstream=${up_pre:-none}) while unbound" || true
     fi
 
     # Switch sys.usb.config off rndis,adb so init.mt6853.usb.rc never rewrites PID=0x6864 / rndis_adb
@@ -832,6 +870,26 @@ cmd_reconcile() {
         log_ncm "Reconciling native NCM tether on $ncm_if (ip=$cur_ip)"
         ensure_native_tether "$ncm_if" >/dev/null 2>&1 || true
     else
+        # Auto-adapt eth0 MTU on SIM switch (e.g. Jio CLAT 1372 <-> Airtel 1400/1500) with 60s cooldown
+        ov_mode=$(tr -d ' \r\n' < "$STATE_DIR/eth0_mtu_override" 2>/dev/null || echo "auto")
+        if [ -z "$ov_mode" ] || [ "$ov_mode" = "auto" ] || [ "$ov_mode" = "AUTO" ]; then
+            up_now=$(get_upstream_iface)
+            if [ -n "$up_now" ]; then
+                opt_mtu=$(detect_optimal_mtu "$up_now")
+                cur_mtu=$(tr -dc '0-9' < "/sys/class/net/$ncm_if/mtu" 2>/dev/null)
+                if [ -n "$opt_mtu" ] && [ -n "$cur_mtu" ] && [ "$opt_mtu" != "$cur_mtu" ]; then
+                    mtu_ts_file="$STATE_DIR/ncm_mtu_switch_ts"
+                    last_mtu_s=$(cat "$mtu_ts_file" 2>/dev/null | tr -dc '0-9')
+                    [ -z "$last_mtu_s" ] && last_mtu_s=0
+                    if [ $((now_s - last_mtu_s)) -ge 60 ]; then
+                        printf '%s\n' "$now_s" > "$mtu_ts_file" 2>/dev/null || true
+                        log_ncm "SIM MTU changed ($cur_mtu -> $opt_mtu on $up_now) — re-binding NCM"
+                        cmd_enable 1 >/dev/null 2>&1 || true
+                        return 0
+                    fi
+                fi
+            fi
+        fi
         tune_ncm_link "$ncm_if"
     fi
 }
