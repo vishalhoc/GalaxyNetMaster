@@ -629,6 +629,7 @@ lock_release() {
 
 cmd_enable() {
     keep_on_fail="${1:-0}"
+    force_rebind="${2:-0}"
     lock_acquire || { echo "ERROR|USB NCM switch is already in progress."; exit 1; }
     trap 'lock_release' EXIT INT TERM
     if ! zcat /proc/config.gz 2>/dev/null | grep -q '^CONFIG_USB_F_NCM=y'; then
@@ -665,12 +666,14 @@ cmd_enable() {
     printf 'NCM\n' > "$PREF_PROTO_FILE"
     printf '1\n' > "$FLAG_FILE"
 
-    # If already on ncm.gs0, UDC is bound, and interface exists, ensure eth0 name + native Android tether + tuning
-    if [ "$(get_active_f1)" = "ncm.gs0" ] && [ -n "$(cat "$GADGET/UDC" 2>/dev/null | tr -d '\r\n ')" ]; then
+    # If already on ncm.gs0, UDC is bound, interface exists, and MTU already matches target, ensure tether + tuning
+    if [ "$force_rebind" != "1" ] && [ "$(get_active_f1)" = "ncm.gs0" ] && [ -n "$(cat "$GADGET/UDC" 2>/dev/null | tr -d '\r\n ')" ]; then
         ncm_if=$(get_ncm_iface || true)
         if [ -n "$ncm_if" ]; then
             ncm_if=$(ensure_eth0_name "$ncm_if")
-            if ensure_native_tether "$ncm_if"; then
+            cur_mtu_e=$(tr -dc '0-9' < "/sys/class/net/$ncm_if/mtu" 2>/dev/null)
+            opt_mtu_e=$(detect_optimal_mtu)
+            if [ -n "$cur_mtu_e" ] && [ "$cur_mtu_e" = "$opt_mtu_e" ] && ensure_native_tether "$ncm_if"; then
                 ip_addr=$("$IP_BIN" -4 addr show dev "$ncm_if" 2>/dev/null | awk '/inet /{print $2}' | head -n 1)
                 up_if=$(get_upstream_iface)
                 isp_dns=$(get_isp_ipv4_dns "$up_if")
@@ -720,7 +723,9 @@ cmd_enable() {
     [ -w /sys/module/u_ether/parameters/rndis_mtu ] && echo "$desired_mtu" > /sys/module/u_ether/parameters/rndis_mtu 2>/dev/null || true
     if [ -d /sys/class/net/eth0 ]; then
         "$IP_BIN" link set dev eth0 down 2>/dev/null || true
-        "$IP_BIN" link set dev eth0 mtu "$desired_mtu" 2>/dev/null && log_ncm "Applied eth0 MTU=$desired_mtu (upstream=${up_pre:-none}) while unbound" || true
+        mtu_err=$("$IP_BIN" link set dev eth0 mtu "$desired_mtu" 2>&1) && log_ncm "Applied eth0 MTU=$desired_mtu (upstream=${up_pre:-none}) while unbound" || log_ncm "WARN: eth0 MTU=$desired_mtu failed: $mtu_err"
+    else
+        log_ncm "No eth0 while unbound; rndis_mtu=$desired_mtu set (upstream=${up_pre:-none})"
     fi
 
     # Switch sys.usb.config off rndis,adb so init.mt6853.usb.rc never rewrites PID=0x6864 / rndis_adb
@@ -884,7 +889,7 @@ cmd_reconcile() {
                     if [ $((now_s - last_mtu_s)) -ge 60 ]; then
                         printf '%s\n' "$now_s" > "$mtu_ts_file" 2>/dev/null || true
                         log_ncm "SIM MTU changed ($cur_mtu -> $opt_mtu on $up_now) — re-binding NCM"
-                        cmd_enable 1 >/dev/null 2>&1 || true
+                        cmd_enable 1 1 >/dev/null 2>&1 || true
                         return 0
                     fi
                 fi
