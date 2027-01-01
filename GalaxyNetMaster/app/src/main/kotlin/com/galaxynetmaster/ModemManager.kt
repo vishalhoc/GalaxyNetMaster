@@ -121,6 +121,7 @@ data class LiveSignalReport(
     val level: Int = 0,
     val source: String = "",
     val score: Int = 0,
+    val scoreExact: Float = 0f,
     val rating: String = "No Signal",
     val dumpLatencyMs: Long = 0L,
     val neighborCount: Int = 0
@@ -298,20 +299,43 @@ object ModemManager {
         )
     }
 
-    suspend fun getDualLiveSignalReports(): Pair<LiveSignalReport, LiveSignalReport> = withContext(Dispatchers.IO) {
+    @Volatile private var cachedMetaTsMs: Long = 0L
+    @Volatile private var cachedMeta0: CachedCellMeta = CachedCellMeta()
+    @Volatile private var cachedMeta1: CachedCellMeta = CachedCellMeta()
+    @Volatile private var cachedAlphas: List<String> = emptyList()
+    @Volatile private var cachedPlmns: List<String> = emptyList()
+    @Volatile private var cachedTypes: List<String> = emptyList()
+
+    private data class CachedCellMeta(
+        val band: String = "",
+        val arfcn: Int = 0,
+        val freqMhz: Double = 0.0,
+        val pci: String = "",
+        val cqi: Int = -1,
+        val ta: Int = -1,
+        val neighborCount: Int = 0
+    )
+
+    suspend fun getDualLiveSignalReports(forceMeta: Boolean = false): Pair<LiveSignalReport, LiveSignalReport> = withContext(Dispatchers.IO) {
         val t0 = System.currentTimeMillis()
-        val cmd = """
-            echo "GNM_A=${'$'}(getprop gsm.operator.alpha 2>/dev/null)"
-            echo "GNM_P=${'$'}(getprop gsm.operator.numeric 2>/dev/null)"
-            echo "GNM_T=${'$'}(getprop gsm.network.type 2>/dev/null)"
-            dumpsys telephony.registry 2>/dev/null | grep -E '^\s*Phone Id=|mServiceState=|mSignalStrength=|mCellInfo='
-        """.trimIndent()
-        val out = RootShell.run(cmd, timeoutSecs = 4).stdout
+        val refreshMeta = forceMeta || cachedMetaTsMs == 0L || (t0 - cachedMetaTsMs) >= 2000L
+        val cmd = if (refreshMeta) {
+            """
+                echo "GNM_A=${'$'}(getprop gsm.operator.alpha 2>/dev/null)"
+                echo "GNM_P=${'$'}(getprop gsm.operator.numeric 2>/dev/null)"
+                echo "GNM_T=${'$'}(getprop gsm.network.type 2>/dev/null)"
+                dumpsys telephony.registry 2>/dev/null | grep -E '^\s*Phone Id=|mServiceState=|mSignalStrength=|mCellInfo='
+            """.trimIndent()
+        } else {
+            // Fast 4 Hz (250 ms) path: only live mServiceState + mSignalStrength (skips bulky stale mCellInfo)
+            "dumpsys telephony.registry 2>/dev/null | grep -E '^\\s*Phone Id=|mServiceState=|mSignalStrength='"
+        }
+        val out = RootShell.run(cmd, timeoutSecs = 3).stdout
         val elapsed = (System.currentTimeMillis() - t0).coerceAtLeast(1L)
 
-        var alphas = emptyList<String>()
-        var plmns = emptyList<String>()
-        var types = emptyList<String>()
+        var alphas = cachedAlphas
+        var plmns = cachedPlmns
+        var types = cachedTypes
         val bodyLines = ArrayList<String>(16)
         for (line in out.lineSequence()) {
             when {
@@ -320,6 +344,12 @@ object ModemManager {
                 line.startsWith("GNM_T=") -> types = line.removePrefix("GNM_T=").split(",")
                 else -> bodyLines.add(line)
             }
+        }
+        if (refreshMeta) {
+            cachedAlphas = alphas
+            cachedPlmns = plmns
+            cachedTypes = types
+            cachedMetaTsMs = t0
         }
         val body = bodyLines.joinToString("\n")
         val now = System.currentTimeMillis()
@@ -330,7 +360,8 @@ object ModemManager {
             plmnProp = plmns.getOrElse(0) { "" }.trim(),
             netProp = types.getOrElse(0) { "" }.trim(),
             nowMs = now,
-            elapsedMs = elapsed
+            elapsedMs = elapsed,
+            metaRefresh = refreshMeta
         )
         val r1 = parseLiveSignalFromBlock(
             block = extractPhoneBlock(body, 1),
@@ -339,7 +370,8 @@ object ModemManager {
             plmnProp = plmns.getOrElse(1) { "" }.trim(),
             netProp = types.getOrElse(1) { "" }.trim(),
             nowMs = now,
-            elapsedMs = elapsed
+            elapsedMs = elapsed,
+            metaRefresh = refreshMeta
         )
         r0 to r1
     }
@@ -349,7 +381,7 @@ object ModemManager {
         if (simSlot == 1) pair.second else pair.first
     }
 
-    private fun computePlacementScore(rsrp: Int, rsrq: Int, sinr: Int): Pair<Int, String> {
+    private fun computePlacementScoreExact(rsrp: Int, rsrq: Int, sinr: Int): Triple<Float, Int, String> {
         var totalWeight = 0.0
         var weightedSum = 0.0
         if (sinr in -30..50) {
@@ -367,15 +399,16 @@ object ModemManager {
             weightedSum += s * 0.20
             totalWeight += 0.20
         }
-        if (totalWeight <= 0.0) return 0 to "No Signal"
-        val score = (weightedSum / totalWeight).roundToInt().coerceIn(0, 100)
+        if (totalWeight <= 0.0) return Triple(0f, 0, "No Signal")
+        val exact = (weightedSum / totalWeight).toFloat().coerceIn(0f, 100f)
+        val score = exact.roundToInt().coerceIn(0, 100)
         val rating = when {
             score >= 80 -> "Excellent"
             score >= 60 -> "Good"
             score >= 40 -> "Fair"
             else -> "Poor"
         }
-        return score to rating
+        return Triple(exact, score, rating)
     }
 
     private fun parseIntIn(text: String, regex: Regex, range: IntRange): Int? {
@@ -390,7 +423,8 @@ object ModemManager {
         plmnProp: String,
         netProp: String,
         nowMs: Long,
-        elapsedMs: Long
+        elapsedMs: Long,
+        metaRefresh: Boolean = true
     ): LiveSignalReport {
         if (block.isBlank()) {
             return LiveSignalReport(
@@ -479,29 +513,31 @@ object ModemManager {
             cqi = -1; ta = -1; level = 0; source = "Unavailable"
         }
 
+        val prevMeta = if (simSlot == 1) cachedMeta1 else cachedMeta0
         val arfcn = when {
-            isNrPrimary -> servingNr?.arfcn?.takeIf { it > 0 } ?: chan
-            else -> servingLte?.earfcn?.takeIf { it > 0 } ?: chan
+            isNrPrimary -> servingNr?.arfcn?.takeIf { it > 0 } ?: chan.takeIf { it > 0 } ?: prevMeta.arfcn
+            else -> servingLte?.earfcn?.takeIf { it > 0 } ?: chan.takeIf { it > 0 } ?: prevMeta.arfcn
         }
         val band = when {
             isNrPrimary -> {
                 val rawB = servingNr?.bands.orEmpty()
-                if (rawB.isNotBlank()) normalizeNrBand(rawB, arfcn) else nrArfcnToBand(arfcn)
+                if (rawB.isNotBlank()) normalizeNrBand(rawB, arfcn)
+                else prevMeta.band.ifBlank { nrArfcnToBand(arfcn) }
             }
             servingLte != null && servingLte.bands.isNotBlank() -> servingLte.bands
-            else -> ""
+            else -> prevMeta.band
         }
         val freqMhz = when {
             isNrPrimary && arfcn > 0 -> nrArfcnToFreqMhz(arfcn)
             !isNrPrimary && arfcn > 0 -> lteEarfcnToFreqMhz(arfcn)
-            else -> 0.0
+            else -> prevMeta.freqMhz
         }
         val pci = when {
             isNrPrimary -> servingNr?.pci?.takeIf { it != "?" && it.isNotBlank() }.orEmpty()
             else -> servingLte?.pci?.takeIf { it != "?" && it.isNotBlank() }.orEmpty()
         }.ifBlank {
             Regex("""mPci\s*=\s*([0-9*]+)""").find(ssLine)?.groupValues?.getOrNull(1)
-                ?.let { sanitizePci(it) } ?: "?"
+                ?.let { sanitizePci(it) }?.takeIf { it != "?" } ?: prevMeta.pci.ifBlank { "?" }
         }
         val ratDisplay = when {
             isNrSa -> "5G NR SA"
@@ -511,9 +547,17 @@ object ModemManager {
             netProp.isNotBlank() -> netProp
             else -> "Unknown"
         }
-        val (score, rating) = computePlacementScore(rsrp, rsrq, sinr)
-        val neighbors = if (isNrPrimary) (nrCells.size - (if (servingNr != null) 1 else 0)).coerceAtLeast(0)
+        val (scoreExact, score, rating) = computePlacementScoreExact(rsrp, rsrq, sinr)
+        val effCqi = if (cqi in 0..15) cqi else prevMeta.cqi
+        val effTa = if (ta in 0..1282) ta else prevMeta.ta
+        val neighbors = if (metaRefresh) {
+            if (isNrPrimary) (nrCells.size - (if (servingNr != null) 1 else 0)).coerceAtLeast(0)
             else (lteCells.size - (if (servingLte != null) 1 else 0)).coerceAtLeast(0)
+        } else prevMeta.neighborCount
+        if (metaRefresh) {
+            val nm = CachedCellMeta(band = band, arfcn = arfcn, freqMhz = freqMhz, pci = pci, cqi = effCqi, ta = effTa, neighborCount = neighbors)
+            if (simSlot == 1) cachedMeta1 = nm else cachedMeta0 = nm
+        }
 
         return LiveSignalReport(
             timestampMs = nowMs,
@@ -532,11 +576,12 @@ object ModemManager {
             rsrq = rsrq,
             sinr = sinr,
             rssi = rssi,
-            cqi = cqi,
-            ta = ta,
+            cqi = effCqi,
+            ta = effTa,
             level = level,
             source = source,
             score = score,
+            scoreExact = scoreExact,
             rating = rating,
             dumpLatencyMs = elapsedMs,
             neighborCount = neighbors

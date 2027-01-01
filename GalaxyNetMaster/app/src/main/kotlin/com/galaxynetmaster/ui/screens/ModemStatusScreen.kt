@@ -87,6 +87,11 @@ private data class MetricStats(
     val hasData: Boolean get() = count > 0
 }
 
+private fun updateEma(prev: Float?, raw: Int, validRange: IntRange, alpha: Float = 0.25f): Float? {
+    if (raw !in validRange) return prev
+    return if (prev == null) raw.toFloat() else prev * (1f - alpha) + raw * alpha
+}
+
 private data class SlotHistory(
     val samples: List<LiveSignalReport> = emptyList(),
     val best: LiveSignalReport? = null,
@@ -94,13 +99,28 @@ private data class SlotHistory(
     val rsrqStats: MetricStats = MetricStats(),
     val sinrStats: MetricStats = MetricStats(),
     val rssiStats: MetricStats = MetricStats(),
-    val sampleCount: Long = 0L
+    val rsrpEma: Float? = null,
+    val rsrqEma: Float? = null,
+    val sinrEma: Float? = null,
+    val rssiEma: Float? = null,
+    val scoreEma: Float? = null,
+    val prevDistinct: LiveSignalReport? = null,
+    val sampleCount: Long = 0L,
+    val freshCount: Long = 0L,
+    val lastFreshMs: Long = 0L
 ) {
     fun push(r: LiveSignalReport): SlotHistory {
-        val nextSamples = (samples + r).takeLast(60) // 30s at 2 Hz
-        val nextBest = if (best == null || r.score > best.score ||
-            (r.score == best.score && r.sinr > best.sinr)
+        val nextSamples = (samples + r).takeLast(120) // 30s at 4 Hz
+        val last = samples.lastOrNull()
+        val changed = last == null ||
+            r.rsrp != last.rsrp || r.rsrq != last.rsrq ||
+            r.sinr != last.sinr || r.rssi != last.rssi || r.pci != last.pci
+        val nextBest = if (best == null || r.scoreExact > best.scoreExact + 0.05f ||
+            (kotlin.math.abs(r.scoreExact - best.scoreExact) <= 0.05f && r.sinr > best.sinr)
         ) r else best
+        val nextScoreEma = if (r.scoreExact > 0f) {
+            if (scoreEma == null) r.scoreExact else scoreEma * 0.72f + r.scoreExact * 0.28f
+        } else scoreEma
         return copy(
             samples = nextSamples,
             best = nextBest,
@@ -108,7 +128,15 @@ private data class SlotHistory(
             rsrqStats = rsrqStats.record(r.rsrq, -43..-1),
             sinrStats = sinrStats.record(r.sinr, -30..50),
             rssiStats = rssiStats.record(r.rssi, -125..-30),
-            sampleCount = sampleCount + 1L
+            rsrpEma = updateEma(rsrpEma, r.rsrp, -156..-31),
+            rsrqEma = updateEma(rsrqEma, r.rsrq, -43..-1),
+            sinrEma = updateEma(sinrEma, r.sinr, -30..50),
+            rssiEma = updateEma(rssiEma, r.rssi, -125..-30),
+            scoreEma = nextScoreEma,
+            prevDistinct = if (changed && last != null) last else prevDistinct,
+            sampleCount = sampleCount + 1L,
+            freshCount = freshCount + if (changed) 1L else 0L,
+            lastFreshMs = if (changed) r.timestampMs else lastFreshMs
         )
     }
 }
@@ -178,7 +206,7 @@ fun ModemStatusScreen() {
         }
     }
 
-    // 2 Hz (500 ms) live dual-SIM signal finder; automatically stops when app is backgrounded or screen off
+    // 4 Hz (250 ms) live dual-SIM signal finder for 1 mm positioning; auto-stops when backgrounded or screen off
     LifecycleAwareEffect(liveEnabled, selectedPage) {
         if (!liveEnabled || selectedPage != 0) return@LifecycleAwareEffect
         while (true) {
@@ -194,7 +222,7 @@ fun ModemStatusScreen() {
                 // Keep last valid sample on transient shell timeout
             }
             val spent = System.currentTimeMillis() - tickStart
-            val waitMs = (500L - spent).coerceAtLeast(100L)
+            val waitMs = (250L - spent).coerceAtLeast(50L)
             delay(waitMs)
         }
     }
@@ -528,25 +556,39 @@ private fun LiveSignalFinderPage(
     val s0 = dualLive?.first
     val s1 = dualLive?.second
 
-    // Live 2 Hz control bar
+    // Live 4 Hz control bar
+    val freshAgeMs = if (active != null && history.lastFreshMs > 0L) {
+        (active.timestampMs - history.lastFreshMs).coerceAtLeast(0L)
+    } else -1L
+    val isJustUpdated = freshAgeMs in 0L..600L
     SectionCard(
-        title = "Live Signal Finder (2×/sec)",
+        title = "Live Signal Finder (4×/sec)",
         icon = Icons.Filled.SignalCellularAlt,
         subtitle = if (active != null) {
-            "Sample #${history.sampleCount} · ${active.dumpLatencyMs} ms read · ${active.source}"
+            val ageTxt = if (freshAgeMs >= 0L) String.format(Locale.ROOT, "%.1fs ago", freshAgeMs / 1000f) else "waiting"
+            "Poll #${history.sampleCount} · ${active.dumpLatencyMs} ms · ${history.freshCount} RF updates ($ageTxt)"
         } else {
-            "Starting 500 ms telephony monitor…"
+            "Starting 250 ms telephony monitor…"
         },
         badge = {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (liveEnabled && isJustUpdated) {
+                    Text(
+                        "NEW",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontSize = 9.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        color = AccentCyan
+                    )
+                }
                 Box(
                     modifier = Modifier
                         .size(9.dp)
                         .clip(CircleShape)
-                        .background(if (liveEnabled) Success else Warning)
+                        .background(if (!liveEnabled) Warning else if (isJustUpdated) AccentCyan else Success)
                 )
                 Text(
-                    if (liveEnabled) "LIVE 2 Hz" else "PAUSED",
+                    if (liveEnabled) "LIVE 4 Hz" else "PAUSED",
                     style = MaterialTheme.typography.labelSmall,
                     fontWeight = FontWeight.Bold,
                     color = if (liveEnabled) Success else Warning
@@ -568,7 +610,7 @@ private fun LiveSignalFinderPage(
             ) {
                 Icon(if (liveEnabled) Icons.Filled.Pause else Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
                 Spacer(Modifier.width(6.dp))
-                Text(if (liveEnabled) "Pause Live" else "Resume 2 Hz", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                Text(if (liveEnabled) "Pause Live" else "Resume 4 Hz", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
             }
             OutlinedButton(
                 onClick = onResetPeak,
@@ -610,7 +652,9 @@ private fun LiveSignalFinderPage(
     // Placement Score + Peak Hold Card
     val scoreColor = scoreToColor(active.score)
     val best = history.best
-    val deltaBest = best?.let { active.score - it.score } ?: 0
+    val deltaBestExact = best?.let { active.scoreExact - it.scoreExact } ?: 0f
+    val deltaBest = kotlin.math.round(deltaBestExact).toInt()
+    val dispScore = history.scoreEma ?: active.scoreExact
     SectionCard(
         title = "Placement Score · SIM ${simSlot + 1} (${active.operator.ifBlank { "Carrier" }})",
         icon = Icons.Filled.CellTower,
@@ -625,21 +669,21 @@ private fun LiveSignalFinderPage(
             Column {
                 Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(
-                        "${active.score}",
-                        fontSize = 38.sp,
+                        String.format(Locale.ROOT, "%.1f", dispScore),
+                        fontSize = 36.sp,
                         fontWeight = FontWeight.ExtraBold,
                         fontFamily = FontFamily.Monospace,
                         color = scoreColor
                     )
                     Text(
-                        "/ 100",
-                        style = MaterialTheme.typography.titleMedium,
+                        "/ 100  (raw ${String.format(Locale.ROOT, "%.1f", active.scoreExact)})",
+                        style = MaterialTheme.typography.labelSmall,
                         color = TextSecondary,
-                        modifier = Modifier.padding(bottom = 6.dp)
+                        modifier = Modifier.padding(bottom = 7.dp)
                     )
                 }
                 Text(
-                    "Weighted: 45% SINR · 35% RSRP · 20% RSRQ",
+                    "Weighted: 45% SINR · 35% RSRP · 20% RSRQ (EMA smoothed for 1 mm moves)",
                     style = MaterialTheme.typography.labelSmall,
                     color = TextTertiary
                 )
@@ -714,17 +758,20 @@ private fun LiveSignalFinderPage(
 
     // 30-second live trend graph
     SectionCard(
-        title = "Live 30s Signal Trend (60 samples @ 2 Hz)",
+        title = "Live 30s Signal Trend (120 samples @ 4 Hz)",
         icon = Icons.Filled.Layers,
         subtitle = "Cyan = RSRP (-120..-65 dBm) · Green = SINR (-5..30 dB) · Dashed = Best Score"
     ) {
         SignalSparkline(samples = history.samples, bestScore = best?.score ?: 0)
     }
 
-    // 4 Detailed Metric Cards with always-visible explanations & target ranges
+    // 4 Detailed Metric Cards with always-visible explanations, EMA smoothing & 1 mm delta
+    val prev = history.prevDistinct
     DetailedSignalMetricCard(
         title = if (active.isNr) "SS-RSRP (Signal Strength)" else "RSRP (Signal Strength)",
         value = active.rsrp,
+        emaValue = history.rsrpEma,
+        prevValue = prev?.rsrp,
         unit = "dBm",
         minVal = -130,
         maxVal = -65,
@@ -737,6 +784,8 @@ private fun LiveSignalFinderPage(
     DetailedSignalMetricCard(
         title = if (active.isNr) "SS-SINR (Clarity & Speed)" else "SINR / RSSNR (Clarity & Speed)",
         value = active.sinr,
+        emaValue = history.sinrEma,
+        prevValue = prev?.sinr,
         unit = "dB",
         minVal = -10,
         maxVal = 30,
@@ -749,6 +798,8 @@ private fun LiveSignalFinderPage(
     DetailedSignalMetricCard(
         title = if (active.isNr) "SS-RSRQ (Quality & Load)" else "RSRQ (Quality & Load)",
         value = active.rsrq,
+        emaValue = history.rsrqEma,
+        prevValue = prev?.rsrq,
         unit = "dB",
         minVal = -22,
         maxVal = -3,
@@ -761,6 +812,8 @@ private fun LiveSignalFinderPage(
     DetailedSignalMetricCard(
         title = "RSSI (Total Channel Power)",
         value = active.rssi,
+        emaValue = history.rssiEma,
+        prevValue = prev?.rssi,
         unit = "dBm",
         minVal = -115,
         maxVal = -50,
@@ -850,6 +903,8 @@ private fun DualSimMiniCard(
 private fun DetailedSignalMetricCard(
     title: String,
     value: Int,
+    emaValue: Float? = null,
+    prevValue: Int? = null,
     unit: String,
     minVal: Int,
     maxVal: Int,
@@ -861,6 +916,7 @@ private fun DetailedSignalMetricCard(
     val valid = value in minVal..maxVal || (unit == "dBm" && value in -156..-30) || (unit == "dB" && value in -43..50)
     val progress = if (valid) ((value - minVal).toFloat() / (maxVal - minVal).toFloat()).coerceIn(0f, 1f) else 0f
     val (qLabel, qColor) = quality
+    val delta = if (valid && prevValue != null && prevValue > -500) value - prevValue else null
 
     SectionCard(
         title = title,
@@ -872,21 +928,44 @@ private fun DetailedSignalMetricCard(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.Bottom
         ) {
-            Text(
-                if (valid) "$value $unit" else "Not reported",
-                fontSize = 24.sp,
-                fontWeight = FontWeight.Bold,
-                fontFamily = FontFamily.Monospace,
-                color = if (valid) qColor else TextTertiary
-            )
-            if (stats.hasData) {
+            Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    "MIN ${stats.min} · AVG ${stats.avg} · BEST ${stats.max}",
-                    style = MaterialTheme.typography.labelSmall,
-                    fontSize = 10.sp,
+                    if (valid) "$value $unit" else "Not reported",
+                    fontSize = 24.sp,
+                    fontWeight = FontWeight.Bold,
                     fontFamily = FontFamily.Monospace,
-                    color = TextSecondary
+                    color = if (valid) qColor else TextTertiary
                 )
+                if (valid && delta != null && delta != 0) {
+                    Text(
+                        if (delta > 0) "▲ +$delta" else "▼ $delta",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace,
+                        color = if (delta > 0) Success else Warning,
+                        modifier = Modifier.padding(bottom = 4.dp)
+                    )
+                }
+            }
+            Column(horizontalAlignment = Alignment.End) {
+                if (valid && emaValue != null) {
+                    Text(
+                        String.format(Locale.ROOT, "EMA %.1f %s", emaValue, unit),
+                        style = MaterialTheme.typography.labelSmall,
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = AccentCyan
+                    )
+                }
+                if (stats.hasData) {
+                    Text(
+                        "MIN ${stats.min} · AVG ${stats.avg} · BEST ${stats.max}",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = TextSecondary
+                    )
+                }
             }
         }
         Spacer(Modifier.height(6.dp))
@@ -932,8 +1011,8 @@ private fun SignalSparkline(samples: List<LiveSignalReport>, bestScore: Int) {
             )
         }
         if (samples.size < 2) return@Canvas
-        val step = w / (60 - 1).toFloat()
-        val startIdx = (60 - samples.size).coerceAtLeast(0)
+        val step = w / (120 - 1).toFloat()
+        val startIdx = (120 - samples.size).coerceAtLeast(0)
 
         fun drawSeries(values: List<Int>, minV: Float, maxV: Float, color: Color) {
             val path = Path()
