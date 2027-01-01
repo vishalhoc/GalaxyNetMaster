@@ -1,7 +1,7 @@
 id=galaxy_suite_companion
 name=Galaxy Master Suite Companion
-version=v1.43
-versionCode=44
+version=v1.44
+versionCode=45
 author=hoc & Antigravity
-description=Galaxy Master Suite companion for SM-M326B with override-safe fq_codel/CAKE AQM, persistent USB RNDIS batching (4/4) & qmult/transport tuning, TCP low-latency pacing (256KB) & printk 4, DNS-guard fix, ISP DNS default, 16-vector stealth.conf anti-detection, dynamic CPU min-freq release, full live tc allowlists, and static iproute2/net tools.
+description=Galaxy Master Suite companion for SM-M326B with reset-proof IMS RCS/ViLTE cleanup (smsip kept), dynamic unbound eth0 MTU=1372 & single TCPMSS clamp, Dual-SIM VoLTE & MBIM hot-reload, fq_codel/CAKE AQM, USB RNDIS/NCM/MBIM tuning, TCP low-latency pacing, stealth.conf, and static net tools.
 minMagisk=24000

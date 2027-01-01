@@ -242,6 +242,8 @@ if should_apply_profile_group rps_steering; then
     echo 32768 > /proc/sys/net/core/rps_sock_flow_entries 2>/dev/null
 fi
 echo 1 > /proc/sys/net/ipv4/ip_forward_use_pmtu 2>/dev/null
+# Default eth0 NCM MTU to 1372 (matches Jio v4-rmnet4 CLAT MTU & >=1280 IPv6 min) unless overridden
+[ -e "$ETH_STATE/eth0_mtu_override" ] || echo 1372 > "$ETH_STATE/eth0_mtu_override" 2>/dev/null || true
 
 # Ensure static ethtool is accessible globally when bundled in ramdisk or module
 if [ -x /debug_ramdisk/ethtool ] && [ ! -x /system/bin/ethtool ]; then
@@ -629,6 +631,10 @@ done
 while iptables -w 2 -t mangle -D FORWARD -o rndis0 -j CLASSIFY --set-class 0000:0001 2>/dev/null; do :; done
 while iptables -w 2 -t mangle -D FORWARD -i rndis0 -j CLASSIFY --set-class 0000:0001 2>/dev/null; do :; done
 while iptables -w 2 -t mangle -D FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; do :; done
+for wan_pat in 'rmnet+' 'v4-rmnet+' 'ccmni+'; do
+    while iptables -w 2 -t mangle -D POSTROUTING -o "$wan_pat" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; do :; done
+    while ip6tables -w 2 -t mangle -D POSTROUTING -o "$wan_pat" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; do :; done
+done
 # Keep exactly ONE IPv6 TCPMSS clamp (Android tetherctrl_mangle_FORWARD only clamps IPv4)
 while ip6tables -w 2 -t mangle -D FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; do :; done
 ip6tables -w 2 -t mangle -I FORWARD 1 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true
@@ -912,8 +918,12 @@ reconcile_multi_device_aqm() {
         apply_stealth_conf
         LAST_STEALTH_SIG=$(cksum "$SC_FILE" 2>/dev/null | awk '{print $1":"$2}')
     fi
-    # Keep IPv4 FORWARD free of duplicate TCPMSS outside tetherctrl_mangle_FORWARD and exactly one IPv6 TCPMSS
+    # Keep IPv4 FORWARD & WAN POSTROUTING free of duplicate TCPMSS outside tetherctrl_mangle_FORWARD and exactly one IPv6 TCPMSS
     while iptables -w 2 -t mangle -D FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; do :; done
+    for wan_pat in 'rmnet+' 'v4-rmnet+' 'ccmni+'; do
+        while iptables -w 2 -t mangle -D POSTROUTING -o "$wan_pat" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; do :; done
+        while ip6tables -w 2 -t mangle -D POSTROUTING -o "$wan_pat" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; do :; done
+    done
     ip6tables -w 2 -t mangle -C FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || ip6tables -w 2 -t mangle -I FORWARD 1 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true
 }
 apply_multi_device_aqm
@@ -1724,12 +1734,38 @@ fi
             fi
         done < "$off_file"
     }
+    enforce_ims_rcs_vilte_off() {
+        [ -f "$ETH_STATE/keep_ims_rcs_vilte" ] && return 0
+        local changed=0 sl xml
+        for sl in 0 1; do
+            xml="/data/user_de/0/com.sec.imsservice/shared_prefs/imsswitch_$sl.xml"
+            [ -f "$xml" ] || continue
+            if grep -qE 'name="(enableServiceVilte|enableServiceRcs|enableServiceRcschat|rcs)" value="true"|name="rcs_user_setting_[^"]*" value="1"' "$xml" 2>/dev/null; then
+                sed -i \
+                    -e 's/\(name="enableServiceVilte" value="\)true"/\1false"/' \
+                    -e 's/\(name="enableServiceRcs" value="\)true"/\1false"/' \
+                    -e 's/\(name="enableServiceRcschat" value="\)true"/\1false"/' \
+                    -e 's/\(name="rcs" value="\)true"/\1false"/' \
+                    -e 's/\(name="rcs_user_setting_[^"]*" value="\)1"/\10"/g' \
+                    "$xml" 2>/dev/null || true
+                chown system:system "$xml" 2>/dev/null || true
+                chmod 660 "$xml" 2>/dev/null || true
+                changed=1
+            fi
+        done
+        if [ "$changed" = "1" ]; then
+            local ipid
+            ipid=$(pidof com.sec.imsservice 2>/dev/null)
+            [ -n "$ipid" ] && kill -9 "$ipid" 2>/dev/null || true
+        fi
+    }
     while true; do
         if is_screen_on; then
             sleep 8
         else
             sleep 20
         fi
+        enforce_ims_rcs_vilte_off
         enforce_volte_off_slots
         PREF_PROTO=$(cat "$ETH_STATE/usb_preferred_protocol" 2>/dev/null | tr -d ' \r\n')
         if [ -z "$PREF_PROTO" ]; then

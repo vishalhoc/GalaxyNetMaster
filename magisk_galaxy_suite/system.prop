@@ -7,7 +7,6 @@ persist.vendor.radio.vonr_enabled=1
 persist.vendor.radio.vonr_setting_enabled=1
 persist.vendor.radio.endc_enabled=1
 persist.vendor.radio.wfc_enabled=1
-persist.vendor.radio.vilte_enabled=1
 persist.vendor.radio.nr_sa_mode=1
 persist.vendor.radio.nr_nsa_mode=1
 persist.vendor.radio.force_nr=true

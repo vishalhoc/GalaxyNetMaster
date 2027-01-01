@@ -11,7 +11,7 @@ if [ "$DEVICE_MODEL" != "SM-M326B" ] || { [ "$DEVICE_CODENAME" != "a32x" ] && [ 
 fi
 
 ui_print "=================================================="
-ui_print "       Galaxy Master Suite Companion v1.43        "
+ui_print "       Galaxy Master Suite Companion v1.44        "
 ui_print "   Hardware-Level Root & 5G Performance Engine    "
 ui_print "=================================================="
 ui_print " "
@@ -42,6 +42,8 @@ mkdir -p /data/adb 2>/dev/null
 mkdir -p /data/local/tmp 2>/dev/null
 STATE_DIR=/data/adb/galaxy_suite_companion
 mkdir -p "$STATE_DIR" 2>/dev/null
+# Seed reset-proof eth0 NCM MTU default (1372 matches Jio v4-rmnet4 CLAT MTU & >=1280 IPv6 min)
+[ -e "$STATE_DIR/eth0_mtu_override" ] || echo 1372 > "$STATE_DIR/eth0_mtu_override" 2>/dev/null || true
 
 if [ -x "$MODPATH/startup_scripts.sh" ]; then
     ui_print "• Migrating only verified Galaxy Suite service.d scripts..."
