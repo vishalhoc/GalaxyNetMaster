@@ -539,6 +539,7 @@ ensure_native_tether() {
         return 1
     fi
 
+    ensure_local_network_route "$ncm_if"
     tune_ncm_link "$ncm_if"
     up_if=$(get_upstream_iface)
     isp_dns=$(get_isp_ipv4_dns "$up_if")
@@ -546,6 +547,20 @@ ensure_native_tether() {
     printf '%s\n' "$up_if" > "$UP_FILE"
     printf '%s\n' "$isp_dns" > "$DNS_FILE"
     return 0
+}
+
+# Self-heal Android netd dropping eth0's IPv4 subnet from table local_network
+# after UDC unbind / down->mtu->up (otherwise replies to PC route out v4-rmnet*!).
+ensure_local_network_route() {
+    local nif="$1"
+    [ -n "$nif" ] || return 0
+    local sub
+    sub=$("$IP_BIN" -4 route show dev "$nif" proto kernel scope link 2>/dev/null | awk '{print $1}' | head -n 1)
+    [ -n "$sub" ] || return 0
+    if ! "$IP_BIN" -4 route show table local_network 2>/dev/null | grep -Fq "$sub dev $nif"; then
+        "$IP_BIN" -4 route replace "$sub" dev "$nif" proto static scope link table local_network 2>/dev/null && \
+            log_ncm "Restored missing $sub dev $nif in table local_network" || true
+    fi
 }
 
 cmd_cleanup() {
@@ -854,6 +869,7 @@ cmd_reconcile() {
     ncm_if=$(ensure_eth0_name "$ncm_if")
     # Fast path (zero dumpsys forks!) when IP is assigned & checked within 30s
     cur_ip=$("$IP_BIN" -4 addr show dev "$ncm_if" 2>/dev/null | awk '/inet /{print $2}' | head -n 1)
+    [ -n "$cur_ip" ] && ensure_local_network_route "$ncm_if"
     now_s=$(date +%s 2>/dev/null || echo 0)
     last_s=$(cat "$NCM_RECON_TS_FILE" 2>/dev/null | tr -dc '0-9')
     [ -z "$last_s" ] && last_s=0
