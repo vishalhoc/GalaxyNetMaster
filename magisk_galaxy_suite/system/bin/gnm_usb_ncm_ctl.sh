@@ -671,6 +671,20 @@ cmd_enable() {
         rm "$f" 2>/dev/null || log_ncm "WARN: rm $f failed"
     done
 
+    # Apply eth0 MTU override (if configured) while UDC is unbound so dev->port_usb == NULL
+    # (ueth_change_mtu returns -EBUSY while USB is bound). Also mirror into rndis_mtu for fresh setups.
+    mtu_override="$STATE_DIR/eth0_mtu_override"
+    if [ -r "$mtu_override" ]; then
+        desired_mtu=$(tr -dc '0-9' < "$mtu_override" 2>/dev/null)
+        if [ -n "$desired_mtu" ] && [ "$desired_mtu" -ge 1280 ] && [ "$desired_mtu" -le 1500 ]; then
+            [ -w /sys/module/u_ether/parameters/rndis_mtu ] && echo "$desired_mtu" > /sys/module/u_ether/parameters/rndis_mtu 2>/dev/null || true
+            if [ -d /sys/class/net/eth0 ]; then
+                "$IP_BIN" link set dev eth0 down 2>/dev/null || true
+                "$IP_BIN" link set dev eth0 mtu "$desired_mtu" 2>/dev/null && log_ncm "Applied eth0 MTU=$desired_mtu while unbound" || true
+            fi
+        fi
+    fi
+
     # Switch sys.usb.config off rndis,adb so init.mt6853.usb.rc never rewrites PID=0x6864 / rndis_adb
     setprop sys.usb.config gnm_ncm 2>/dev/null || true
     [ -w "$GADGET/os_desc/use" ] && echo 0 > "$GADGET/os_desc/use" 2>/dev/null || true
