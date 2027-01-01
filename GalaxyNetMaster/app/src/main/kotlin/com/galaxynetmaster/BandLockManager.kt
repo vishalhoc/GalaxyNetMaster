@@ -200,6 +200,44 @@ object BandLockManager {
         RootShell.run("sm_band_ctl open-main 2>/dev/null || am broadcast -a com.samsung.android.action.SECRET_CODE -d android_secret_code://27663368378 -p com.sec.android.RilServiceModeApp").success
     }
 
+    suspend fun openServiceModeFreqLock(): Boolean = withContext(Dispatchers.IO) {
+        RootShell.run(smBinCmd("open-freq-lock"), 35).success
+    }
+
+    /** Reads live modem-enforced LTE FREQ LOCK state (Current FREQ: FULL or locked EARFCN). */
+    suspend fun readRealLteFreqLock(): Pair<TargetCellState?, String> = withContext(Dispatchers.IO) {
+        smMutex.withLock {
+            val res = RootShell.run(smBinCmd("read-lte-lock com.galaxynetmaster/.MainActivity"), 45)
+            val kv = res.stdout.lineSequence()
+                .filter { it.contains("=") }
+                .associate { it.substringBefore("=").trim() to it.substringAfter("=").trim() }
+            if (kv["OK"] != "1") {
+                val err = kv["ERROR"] ?: res.output.ifBlank { "Could not read modem LTE FREQ LOCK" }
+                return@withLock null to "✗ $err"
+            }
+            val cur = kv["CURRENT_FREQ"].orEmpty().ifBlank { "UNKNOWN" }
+            val isLocked = kv["IS_LOCKED"] == "1"
+            val state = if (isLocked) {
+                val saved = getCurrentTargetCell()
+                val pciList = if (saved.arfcn == cur) saved.pciList else emptyList()
+                val label = "LTE EARFCN $cur" + if (pciList.isNotEmpty()) " PCI ${pciList.joinToString(",")}" else ""
+                val st = TargetCellState(isLocked = true, arfcn = cur, pciList = pciList, label = label)
+                val conf = buildString {
+                    appendLine("ARFCN=$cur")
+                    if (pciList.isNotEmpty()) appendLine("PCI=${pciList.joinToString(",")}")
+                    appendLine("LOCKED=true")
+                    appendLine("SOURCE=Modem LTE FREQ LOCK")
+                }
+                RootShell.run("mkdir -p $STATE_DIR && printf %s ${RootShell.quote(conf)} > $STATE_DIR/target_cell.conf && chmod 600 $STATE_DIR/target_cell.conf")
+                st
+            } else {
+                RootShell.run("rm -f $STATE_DIR/target_cell.conf $STATE_DIR/target_cells.conf")
+                TargetCellState(isLocked = false, label = "FULL (Unlocked)")
+            }
+            state to if (isLocked) "✓ Live modem LTE FREQ LOCK: EARFCN $cur" else "✓ Live modem LTE FREQ LOCK: FULL (Unlocked)"
+        }
+    }
+
     private fun smBinCmd(args: String): String = """
         BIN=${'$'}(command -v sm_band_ctl 2>/dev/null)
         [ -x "${'$'}BIN" ] || BIN=/data/adb/modules/galaxy_suite_companion/system/bin/sm_band_ctl
@@ -392,7 +430,7 @@ object BandLockManager {
         unlockAllRealModemBands(simSlot).second
     }
 
-    // ── Frequency / ARFCN Lock (honest single-RAT AT command via at_cmd) ────
+    // ── Frequency / ARFCN + PCI Lock (Real SM-M326B LTE FREQ LOCK Engine) ────
     suspend fun lockTargetCell(arfcn: String, pciList: List<String> = emptyList()): String =
         withContext(Dispatchers.IO) {
             val cleanArfcn = arfcn.trim()
@@ -403,59 +441,87 @@ object BandLockManager {
             }
             val arfcnInt = cleanArfcn.toIntOrNull()
                 ?: return@withContext "ARFCN must be a positive integer; no radio setting was changed."
-            if (arfcnInt !in 1..3_279_165 || cleanPcis.any { pci -> pci.toIntOrNull()?.let { it in 0..1007 } != true }) {
-                return@withContext "ARFCN or PCI is outside the NR/LTE numeric range; no radio setting was changed."
-            }
-
-            // Choose the exact RAT command based on ARFCN range (never fire both blindly!)
             val isNr = arfcnInt >= 100_000
-            val atCmd = if (isNr) "AT+ENRCFREQLOCK=1,$arfcnInt" else "AT+EERFFCN=1,$arfcnInt"
-            val result = sendAtCommand(atCmd, 3)
-            if (!result.isOk) {
-                return@withContext "✗ Modem did not accept $atCmd (${result.response.ifBlank { "no response" }}).\nOn stock SM-M326B MD1 firmware, /dev/ttyC_AT (CCCI 258/259) is not served by the modem. Use *#2263# Band Selection for real hardware band locks."
+            if (isNr) {
+                return@withContext "✗ SM-M326B (M326BXXSCCYD2) baseband only exposes hardware EARFCN + PCI locking for LTE (not NR-ARFCN).\nRaw AT /dev/ttyC_AT (AT+ENRCFREQLOCK) is disabled in signed md1img.\nUse the Bands tab (*#2263#) to lock 5G NR bands (n28 / n78 / etc.) instead."
+            }
+            val primaryPci = cleanPcis.firstOrNull().orEmpty()
+            if (primaryPci.isNotBlank()) {
+                val pciInt = primaryPci.toIntOrNull()
+                if (pciInt == null || pciInt !in 0..503) {
+                    return@withContext "LTE PCI must be between 0 and 503 (got '$primaryPci'); no radio setting was changed."
+                }
             }
 
-            val pciStr = cleanPcis.joinToString(",")
-            val confLines = buildString {
-                appendLine("ARFCN=$arfcnInt")
-                if (pciStr.isNotBlank()) appendLine("PCI=$pciStr")
-                appendLine("LOCKED=true")
-                appendLine("LTE_ACK=${!isNr}")
-                appendLine("NR_ACK=$isNr")
-            }
-            val setup = RootShell.run("mkdir -p $STATE_DIR && printf %s ${RootShell.quote(confLines)} > $STATE_DIR/target_cell.conf && chmod 600 $STATE_DIR/target_cell.conf")
-            if (!setup.success) return@withContext "Modem acknowledged $atCmd, but failed to save recovery state: ${setup.output}"
+            smMutex.withLock {
+                val res = RootShell.run(
+                    smBinCmd("lock-lte-cell $arfcnInt ${RootShell.quote(primaryPci)} com.galaxynetmaster/.MainActivity"),
+                    90
+                )
+                val kv = res.stdout.lineSequence()
+                    .filter { it.contains("=") }
+                    .associate { it.substringBefore("=").trim() to it.substringAfter("=").trim() }
+                if (kv["OK"] != "1") {
+                    val err = kv["ERROR"] ?: res.output.ifBlank { "sm_band_ctl lock-lte-cell failed" }
+                    return@withLock "✗ LTE EARFCN/PCI lock failed: $err"
+                }
 
-            cycleRadio()
-            val pciNote = if (cleanPcis.isNotEmpty()) " (PCI ${cleanPcis.joinToString(", ")} saved as note only — AT command locks ARFCN only)" else ""
-            "✓ Modem acknowledged $atCmd$pciNote. Verify live serving cell."
+                val curFreq = kv["CURRENT_FREQ"].orEmpty()
+                val band = kv["BAND"].orEmpty()
+                val pciStatus = kv["PCI_STATUS"].orEmpty()
+                val pciMsg = kv["PCI_MSG"].orEmpty()
+                val confLines = buildString {
+                    appendLine("ARFCN=$arfcnInt")
+                    appendLine("BAND=$band")
+                    if (primaryPci.isNotBlank()) appendLine("PCI=$primaryPci")
+                    appendLine("PCI_STATUS=$pciStatus")
+                    appendLine("CURRENT_FREQ=$curFreq")
+                    appendLine("LOCKED=true")
+                    appendLine("SOURCE=Modem LTE FREQ LOCK")
+                }
+                RootShell.run("mkdir -p $STATE_DIR && chmod 700 $STATE_DIR && printf %s ${RootShell.quote(confLines)} > $STATE_DIR/target_cell.conf && chmod 600 $STATE_DIR/target_cell.conf")
+
+                val freqLine = if (curFreq == arfcnInt.toString()) {
+                    "✓ Modem NV VERIFIED: Current FREQ = $curFreq ($band)"
+                } else {
+                    "✓ Submitted LTE $band EARFCN $arfcnInt (modem readback: '${curFreq.ifBlank { "pending" }}')"
+                }
+                val pciLine = when {
+                    primaryPci.isBlank() -> "\nPCI: Any (no PCI lock requested)"
+                    pciStatus == "APPLIED" -> "\n✓ PCI Lock submitted: PCI $primaryPci ($pciMsg)"
+                    else -> "\n⚠ PCI Lock status ($pciStatus): $pciMsg"
+                }
+                val extraPciNote = if (cleanPcis.size > 1) "\nNote: modem accepts 1 PCI at a time; used primary PCI $primaryPci." else ""
+                "$freqLine$pciLine$extraPciNote"
+            }
         }
 
     suspend fun lockTargetCell(arfcn: String, pci: String = ""): String =
         lockTargetCell(arfcn, if (pci.isNotBlank()) listOf(pci) else emptyList())
 
     suspend fun clearTargetCell(forceClearSavedState: Boolean = false): String = withContext(Dispatchers.IO) {
-        val saved = RootShell.run("cat $STATE_DIR/target_cell.conf 2>/dev/null").stdout
-        if (saved.isBlank()) {
-            return@withContext "No saved target-cell lock state found."
+        if (forceClearSavedState) {
+            RootShell.run("rm -f $STATE_DIR/target_cell.conf $STATE_DIR/target_cells.conf")
+            return@withContext "Cleared saved cell-lock state. Tap 'Unlock (FULL)' to also reset modem NV."
         }
-        val unlockLte = saved.lineSequence().any { it.trim() == "LTE_ACK=true" }
-        val unlockNr = saved.lineSequence().any { it.trim() == "NR_ACK=true" }
-        val unlockResults = mutableListOf<AtResult>()
-        if (unlockLte) unlockResults += sendAtCommand("AT+EERFFCN=0,0", 2)
-        if (unlockNr) unlockResults += sendAtCommand("AT+ENRCFREQLOCK=0", 2)
-
-        val modemAcked = unlockResults.isNotEmpty() && unlockResults.all { it.isOk }
-        if (!modemAcked && !forceClearSavedState) {
-            return@withContext "⚠ Modem did not acknowledge unlock over /dev/ttyC_AT (${unlockResults.firstOrNull()?.response?.ifBlank { "no response" } ?: "none"}). Stock M326B MD1 firmware does not serve ttyC_AT; saved state retained."
-        }
-        val cleanup = RootShell.run("rm -f $STATE_DIR/target_cell.conf $STATE_DIR/target_cells.conf")
-        if (!cleanup.success) return@withContext "Failed to remove saved state: ${cleanup.output}"
-        if (modemAcked) {
-            cycleRadio()
-            "✓ Modem acknowledged target-cell unlock and saved state was removed."
-        } else {
-            "Cleared stale target_cell.conf saved state (modem AT channel unavailable on stock MD1)."
+        smMutex.withLock {
+            val res = RootShell.run(smBinCmd("unlock-lte-cell com.galaxynetmaster/.MainActivity"), 55)
+            val kv = res.stdout.lineSequence()
+                .filter { it.contains("=") }
+                .associate { it.substringBefore("=").trim() to it.substringAfter("=").trim() }
+            if (kv["OK"] != "1") {
+                val err = kv["ERROR"] ?: res.output.ifBlank { "sm_band_ctl unlock-lte-cell failed" }
+                return@withLock "✗ Could not reset modem LTE FREQ LOCK: $err"
+            }
+            RootShell.run("rm -f $STATE_DIR/target_cell.conf $STATE_DIR/target_cells.conf")
+            val before = kv["BEFORE"].orEmpty().ifBlank { "unknown" }
+            val reply = kv["REPLY"].orEmpty()
+            val rebootReq = kv["REBOOT_REQUIRED"] == "1"
+            buildString {
+                append("✓ Modem LTE FREQ LOCK reset to FULL (was: $before).")
+                if (reply.isNotBlank()) append("\nModem reply: $reply")
+                if (rebootReq) append("\n⚠ Reboot the phone to apply FULL frequency scan on the baseband.")
+            }
         }
     }
 

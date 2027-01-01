@@ -1978,10 +1978,10 @@ fun BandControlScreen() {
         SectionCard(
             title = "ARFCN / PCI Cell Lock",
             icon = Icons.Filled.GpsFixed,
-            subtitle = "Lock modem to ARFCN + optional multi-PCI whitelist per frequency",
+            subtitle = "Real SM-M326B LTE EARFCN + PCI modem NV control (NR uses Band Lock)",
             badge = {
                 StatusPill(
-                    label = if (targetCellState.isLocked) "AT ACK" else "AUTO",
+                    label = if (targetCellState.isLocked) "MODEM NV" else "FULL",
                     active = targetCellState.isLocked,
                     activeColor = if (targetCellState.isLocked) Warning else Success
                 )
@@ -2489,31 +2489,34 @@ fun BandControlScreen() {
                 )
             }
 
-            // ── AT Command Quick Actions ──
+            // ── Real Modem Readback & Quick Actions ──
             Spacer(Modifier.height(8.dp))
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 LoadingOutlinedButton(
-                    text = "Query ARFCN",
+                    text = "Read Modem Lock",
                     onClick = {
                         coroutineScope.launch {
-                            val r = BandLockManager.queryEarfcn()
-                            val nr = BandLockManager.queryNrFreqLock()
-                            actionMsg = "AT+EERFFCN?: ${r.response.take(80)}\nAT+ENRCFREQLOCK?: ${nr.response.take(80)}"
+                            applyingTargetCell = true
+                            val (st, msg) = BandLockManager.readRealLteFreqLock()
+                            if (st != null) targetCellState = st
+                            actionMsg = msg
+                            applyingTargetCell = false
                         }
                     },
-                    modifier = Modifier.weight(1f),
-                    icon = Icons.Filled.Terminal
+                    modifier = Modifier.weight(1.2f),
+                    isLoading = applyingTargetCell,
+                    icon = Icons.Filled.Refresh
                 )
                 LoadingOutlinedButton(
-                    text = "Query PCI",
+                    text = "Open Freq Menu",
                     onClick = {
                         coroutineScope.launch {
-                            val r = BandLockManager.queryCurrentPci()
-                            actionMsg = "AT+ENIINFO?: ${r.response.take(120)}"
+                            val ok = BandLockManager.openServiceModeFreqLock()
+                            actionMsg = if (ok) "Opened LTE FREQ LOCK menu." else "Could not open LTE FREQ LOCK menu (unlock screen)."
                         }
                     },
                     modifier = Modifier.weight(1f),
-                    icon = Icons.Filled.Terminal
+                    icon = Icons.Filled.OpenInNew
                 )
             }
 
@@ -2560,9 +2563,9 @@ fun BandControlScreen() {
                             )
                         }
                         Text(
-                            "ℹ AT+EERFFCN locks frequency; PCI is advisory (modem may still pick any PCI on that ARFCN)",
+                            "ℹ Real LTE EARFCN + PCI lock written to SM-M326B modem NV (read back live). Unlock (FULL) requests a reboot from the baseband to restore full-band scan.",
                             style = MaterialTheme.typography.labelSmall,
-                            color = TextSecondary.copy(alpha = 0.6f),
+                            color = TextSecondary.copy(alpha = 0.7f),
                             fontSize = 9.sp,
                             lineHeight = 13.sp
                         )

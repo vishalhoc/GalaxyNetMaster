@@ -1,7 +1,7 @@
 id=galaxy_suite_companion
 name=Galaxy Master Suite Companion
-version=v1.46
-versionCode=47
+version=v1.47
+versionCode=48
 author=hoc & Antigravity
-description=Galaxy Master Suite companion for SM-M326B with auto per-SIM dynamic MTU (Jio/Airtel/any carrier), reset-proof IMS RCS/ViLTE cleanup (smsip kept), single TCPMSS clamp, Dual-SIM VoLTE & MBIM hot-reload, fq_codel/CAKE AQM, USB RNDIS/NCM/MBIM tuning, TCP low-latency pacing, stealth.conf, and static net tools.
+description=Galaxy Master Suite companion for SM-M326B with real LTE EARFCN + PCI modem lock control (sm_band_ctl), auto per-SIM dynamic MTU, reset-proof IMS RCS/ViLTE cleanup (smsip kept), single TCPMSS clamp, Dual-SIM VoLTE & MBIM hot-reload, fq_codel/CAKE AQM, USB RNDIS/NCM/MBIM tuning, TCP low-latency pacing, stealth.conf, and static net tools.
 minMagisk=24000
