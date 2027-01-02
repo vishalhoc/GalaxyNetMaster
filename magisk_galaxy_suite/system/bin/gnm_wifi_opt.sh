@@ -8,6 +8,8 @@ for nm in main_thread hif_thread rx_thread; do
 done
 # Note: autoPerfCfg ForceEnable:1 caused Wake cmd overflow (112x); leave default dynamic!
 [ -w /proc/net/wlan/autoPerfCfg ] && echo "ForceEnable:0" > /proc/net/wlan/autoPerfCfg 2>/dev/null || true
+# Silence verbose WLAN INFO/STATE/EVENT dmesg spam (keep ERROR+WARN only = 0x03)
+[ -w /proc/net/wlan/dbgLevel ] && echo "0xff:0x03" > /proc/net/wlan/dbgLevel 2>/dev/null || true
 for iface in wlan0 swlan0; do
   if [ -d "/sys/class/net/$iface" ]; then
     ip link set dev "$iface" txqueuelen 2500 2>/dev/null || true
