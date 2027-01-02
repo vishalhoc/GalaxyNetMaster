@@ -324,11 +324,11 @@ object ModemManager {
                 echo "GNM_A=${'$'}(getprop gsm.operator.alpha 2>/dev/null)"
                 echo "GNM_P=${'$'}(getprop gsm.operator.numeric 2>/dev/null)"
                 echo "GNM_T=${'$'}(getprop gsm.network.type 2>/dev/null)"
-                dumpsys telephony.registry 2>/dev/null | grep -E '^\s*Phone Id=|mServiceState=|mSignalStrength=|mCellInfo='
+                dumpsys telephony.registry 2>/dev/null | grep -E '^[[:space:]]*(Phone Id=|mServiceState=|mSignalStrength=|mCellInfo=)'
             """.trimIndent()
         } else {
             // Fast 4 Hz (250 ms) path: only live mServiceState + mSignalStrength (skips bulky stale mCellInfo)
-            "dumpsys telephony.registry 2>/dev/null | grep -E '^\\s*Phone Id=|mServiceState=|mSignalStrength='"
+            "dumpsys telephony.registry 2>/dev/null | grep -E '^[[:space:]]*(Phone Id=|mServiceState=|mSignalStrength=)'"
         }
         val out = RootShell.run(cmd, timeoutSecs = 3).stdout
         val elapsed = (System.currentTimeMillis() - t0).coerceAtLeast(1L)
