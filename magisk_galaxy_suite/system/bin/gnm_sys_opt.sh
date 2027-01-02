@@ -1,8 +1,25 @@
 #!/system/bin/sh
 # Persistent GalaxyNetMaster Kernel/CPU/VM/UFS tuning
-# 1. Unlock MTK PPM userlimit_min_cpu_freq (fixes 2.0 GHz idle lock & 47C heat)
+# 1. Unlock MTK PPM userlimit min & max CPU freq (fixes 2.0 GHz idle lock & 1.65 GHz cap)
 [ -w /proc/ppm/policy/userlimit_min_cpu_freq ] && echo "0 -1" > /proc/ppm/policy/userlimit_min_cpu_freq 2>/dev/null || true
 [ -w /proc/ppm/policy/userlimit_min_cpu_freq ] && echo "1 -1" > /proc/ppm/policy/userlimit_min_cpu_freq 2>/dev/null || true
+[ -w /proc/ppm/policy/userlimit_max_cpu_freq ] && echo "0 -1" > /proc/ppm/policy/userlimit_max_cpu_freq 2>/dev/null || true
+[ -w /proc/ppm/policy/userlimit_max_cpu_freq ] && echo "1 -1" > /proc/ppm/policy/userlimit_max_cpu_freq 2>/dev/null || true
+# 1b. Disable scheduler stats accounting overhead & stop unused debug/telemetry daemons
+[ -w /proc/sys/kernel/sched_schedstats ] && echo 0 > /proc/sys/kernel/sched_schedstats 2>/dev/null || true
+for svc in netdiag emdlogger connsyslogger ewlogd adsp_log traced traced_probes; do
+  stop "$svc" >/dev/null 2>&1 || true
+done
+# 1c. Apply RPS/XPS/RFS to whichever rmnet* interface is currently UP (covers dual-SIM rmnet4/etc.)
+for d in /sys/class/net/rmnet*; do
+  [ -d "$d" ] || continue
+  n=$(basename "$d")
+  if ip link show "$n" 2>/dev/null | grep -q "UP"; then
+    echo fc > "$d/queues/rx-0/rps_cpus" 2>/dev/null || true
+    echo 4096 > "$d/queues/rx-0/rps_flow_cnt" 2>/dev/null || true
+    [ -w "$d/queues/tx-0/xps_cpus" ] && echo 3f > "$d/queues/tx-0/xps_cpus" 2>/dev/null || true
+  fi
+done
 # 2. Smooth 8 GB RAM VM/dirty-page thresholds (prevents direct-reclaim & writeback stalls)
 [ -w /proc/sys/vm/min_free_kbytes ] && echo 32768 > /proc/sys/vm/min_free_kbytes 2>/dev/null || true
 [ -w /proc/sys/vm/dirty_ratio ] && echo 12 > /proc/sys/vm/dirty_ratio 2>/dev/null || true
@@ -34,4 +51,8 @@ sysctl -w net.ipv4.tcp_keepalive_probes=6 >/dev/null 2>&1 || true
 sysctl -w net.ipv4.ip_local_port_range="10240 65535" >/dev/null 2>&1 || true
 # 6. Keep timers off busy USB (cpu6) and modem DPMAIF (cpu7) IRQ cores
 sysctl -w kernel.timer_migration=0 >/dev/null 2>&1 || true
+# 7. Keep BBR2 if compiled in kernel (fallback to bbr)
+if grep -qw bbr2 /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null; then
+  sysctl -w net.ipv4.tcp_congestion_control=bbr2 >/dev/null 2>&1 || true
+fi
 exit 0

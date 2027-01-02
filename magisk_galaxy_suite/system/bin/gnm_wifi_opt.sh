@@ -11,7 +11,13 @@ done
 for iface in wlan0 swlan0; do
   if [ -d "/sys/class/net/$iface" ]; then
     ip link set dev "$iface" txqueuelen 2500 2>/dev/null || true
+    [ -w "/sys/class/net/$iface/queues/rx-0/rps_cpus" ] && echo fc > "/sys/class/net/$iface/queues/rx-0/rps_cpus" 2>/dev/null || true
+    [ -w "/sys/class/net/$iface/queues/rx-0/rps_flow_cnt" ] && echo 4096 > "/sys/class/net/$iface/queues/rx-0/rps_flow_cnt" 2>/dev/null || true
+    [ -w "/sys/class/net/$iface/queues/tx-0/xps_cpus" ] && echo 3f > "/sys/class/net/$iface/queues/tx-0/xps_cpus" 2>/dev/null || true
   fi
 done
-command -v iw >/dev/null 2>&1 && iw dev wlan0 set power_save off 2>/dev/null || true
+command -v iw >/dev/null 2>&1 && {
+  iw dev wlan0 set power_save off 2>/dev/null || true
+  iw dev swlan0 set power_save off 2>/dev/null || true
+}
 exit 0

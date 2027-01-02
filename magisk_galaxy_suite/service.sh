@@ -451,16 +451,26 @@ fi
 if [ ! -f "$ETH_STATE/ultra_stable_profile" ]; then
     sysctl -w net.core.netdev_max_backlog=8192 2>/dev/null
     sysctl -w net.core.default_qdisc=fq_codel 2>/dev/null
-    sysctl -w net.ipv4.tcp_congestion_control=bbr 2>/dev/null
+    if grep -qw bbr2 /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null; then
+        sysctl -w net.ipv4.tcp_congestion_control=bbr2 2>/dev/null
+    else
+        sysctl -w net.ipv4.tcp_congestion_control=bbr 2>/dev/null
+    fi
 fi
 sysctl -w net.ipv4.tcp_low_latency=1 2>/dev/null
 sysctl -w net.ipv4.tcp_autocorking=0 2>/dev/null
 # Suppress noisy debug-level kernel printk (e.g. u_ether eth_start_xmit burst callbacks)
 [ -w /proc/sys/kernel/printk ] && echo "4 4 1 7" > /proc/sys/kernel/printk 2>/dev/null || true
-# Release stuck 2.0 GHz PPM min-freq floor on boot (keeps thermal_limit & full 2.0 GHz boost intact)
-if [ ! -f "$ETH_STATE/keep_cpu_min_lock" ] && [ -w /proc/ppm/policy/userlimit_min_cpu_freq ]; then
-    echo "0 -1" > /proc/ppm/policy/userlimit_min_cpu_freq 2>/dev/null || true
-    echo "1 -1" > /proc/ppm/policy/userlimit_min_cpu_freq 2>/dev/null || true
+# Release stuck 2.0 GHz PPM min-freq floor & max-freq cap on boot
+if [ ! -f "$ETH_STATE/keep_cpu_min_lock" ]; then
+    if [ -w /proc/ppm/policy/userlimit_min_cpu_freq ]; then
+        echo "0 -1" > /proc/ppm/policy/userlimit_min_cpu_freq 2>/dev/null || true
+        echo "1 -1" > /proc/ppm/policy/userlimit_min_cpu_freq 2>/dev/null || true
+    fi
+    if [ -w /proc/ppm/policy/userlimit_max_cpu_freq ]; then
+        echo "0 -1" > /proc/ppm/policy/userlimit_max_cpu_freq 2>/dev/null || true
+        echo "1 -1" > /proc/ppm/policy/userlimit_max_cpu_freq 2>/dev/null || true
+    fi
 fi
 
 # Schedutil latency hint (500us when ultra_stable_profile active to avoid 0us thrash)
